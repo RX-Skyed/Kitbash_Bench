@@ -1571,6 +1571,67 @@ function assignParts() {
 }
 const overlapBox = (a, b) => { const ix = Math.max(0, Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0)), iy = Math.max(0, Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0)); return ix * iy / Math.min((a.x1 - a.x0) * (a.y1 - a.y0), (b.x1 - b.x0) * (b.y1 - b.y0)); };
 function bkName(uuid) { return partById(uuid)?.name || '?'; }
+/**
+ * A small picture of a part: shaded grey, from a three-quarter view, or (given a match) seen the way the booklet
+ * drawing shows it, so the two can be compared at a glance. Cached.
+ */
+const bkThumbs = new Map(); let bkThumbR = null;
+function partThumb(uuid, match) {
+  const m = partById(uuid); if (!m) return '';
+  const Rd = match && bk.bank ? drawnRotation(bk.bank, { part: uuid, match }) : null, key = `${uuid}|${m.userData.part.geomKey}|${Rd ? match.view + ':' + match.ang : '-'}`;
+  if (bkThumbs.has(key)) return bkThumbs.get(key);
+  const S = 128;
+  if (!bkThumbR) { bkThumbR = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true }); bkThumbR.setSize(S, S, false); bkThumbR.setClearColor(0x000000, 0); }
+  const sc = new THREE.Scene(), g = m.geometry; g.computeBoundingSphere(); const c = g.boundingSphere.center, R = g.boundingSphere.radius;
+  sc.add(new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color: '#c4c8cc', roughness: 0.7, metalness: 0, flatShading: true, side: THREE.DoubleSide })));
+  sc.add(new THREE.HemisphereLight('#e8edf2', '#3a332c', 2.2));
+  const cam = new THREE.OrthographicCamera(-R, R, R, -R, 0.01, R * 10);
+  if (Rd) { const q = new THREE.Quaternion().setFromRotationMatrix(Rd.clone().transpose()); cam.quaternion.copy(q); cam.position.copy(V(0, 0, 4 * R).applyQuaternion(q).add(c)); }
+  else { cam.up.set(0, 0, 1); cam.position.set(c.x + 2.2 * R, c.y - 3 * R, c.z + 1.8 * R); cam.lookAt(c); }
+  cam.updateMatrixWorld();
+  const key2 = new THREE.DirectionalLight('#ffffff', 1.6); key2.position.copy(c).add(V(-1, 1.5, 3).applyQuaternion(cam.quaternion).multiplyScalar(R)); key2.target.position.copy(c); sc.add(key2, key2.target);
+  cam.updateMatrixWorld(); bkThumbR.render(sc, cam);
+  const url = bkThumbR.domElement.toDataURL('image/png'); bkThumbs.set(key, url); return url;
+}
+/** Pick which part a drawing shows, from pictures: best fits first, with the drawing itself beside them. */
+function bookletPicker(it, anchor) {
+  document.querySelector('.bw-picker')?.remove();
+  const pop = document.createElement('div'); pop.className = 'bw-picker'; pop.setAttribute('role', 'dialog'); pop.setAttribute('aria-label', 'Which part is this?');
+  const head = document.createElement('div'); head.className = 'bw-ph';
+  const pg = bk.pages[it.page], cv = document.createElement('canvas'), w = it.x1 - it.x0, h = it.y1 - it.y0, k = Math.min(1, 140 / Math.max(w, h));
+  cv.width = Math.max(1, Math.round(w * k)); cv.height = Math.max(1, Math.round(h * k));
+  { const t = document.createElement('canvas'); t.width = w; t.height = h; const tc = t.getContext('2d'), im = tc.createImageData(w, h);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const s0 = ((it.y0 + y) * pg.w + it.x0 + x) * 4, d0 = (y * w + x) * 4; for (let j = 0; j < 4; j++) im.data[d0 + j] = pg.data[s0 + j]; }
+    tc.putImageData(im, 0, 0); cv.getContext('2d').drawImage(t, 0, 0, cv.width, cv.height); }
+  const ht = document.createElement('div'); ht.innerHTML = `<b>Which part is this?</b><small>Step ${it.step + 1}. Each part is shown the way it would look in this drawing.</small>`;
+  const close = document.createElement('button'); close.type = 'button'; close.className = 'icon-btn'; close.textContent = '×'; close.setAttribute('aria-label', 'Close');
+  head.append(cv, ht, close); pop.append(head);
+  const grid = document.createElement('div'); grid.className = 'bw-grid';
+  const choose = key => { it.part = key; it.chosen = true; it.unsure = false; if (key) for (const o of bk.items) if (o !== it && o.part === key && !o.chosen) o.part = null;
+    it.match = (it.matches || []).find(m => m.key === key) || null; pop.remove(); drawBooklet(); };
+  const scores = new Map((it.matches || []).map(m => [m.key, m]));
+  const all = liveParts().filter(m => !m.userData.part.grower).sort((a, b) => (scores.get(b.uuid)?.iou ?? 0) - (scores.get(a.uuid)?.iou ?? 0));
+  for (const m of all) {
+    const b = document.createElement('button'); b.type = 'button'; b.className = 'bw-cell' + (it.part === m.uuid ? ' on' : '');
+    const used = bk.items.find(o => o !== it && o.part === m.uuid);
+    const im = document.createElement('img'); im.alt = ''; im.src = partThumb(m.uuid, scores.get(m.uuid));
+    const n = document.createElement('span'); n.textContent = m.name;
+    const f = document.createElement('small'); const sc2 = scores.get(m.uuid); f.textContent = (sc2 ? `${Math.round(sc2.iou * 100)}% fit` : '') + (used ? ` · now on step ${used.step + 1}` : '');
+    b.title = m.name + (used ? ` (picking it here takes it off step ${used.step + 1}'s box)` : '');
+    b.append(im, n, f); b.addEventListener('click', () => choose(m.uuid)); grid.append(b);
+  }
+  const none = document.createElement('button'); none.type = 'button'; none.className = 'bw-cell none' + (!it.part ? ' on' : '');
+  none.innerHTML = '<span class="bw-x">∅</span><span>Not a part</span><small>an assembly, a photo…</small>'; none.addEventListener('click', () => choose(null)); grid.append(none);
+  pop.append(grid);
+  const host = $('dlg-build'); host.append(pop);
+  const r = anchor.getBoundingClientRect(), hr = host.getBoundingClientRect();
+  pop.style.top = (host.scrollTop + Math.max(8, Math.min(r.top - hr.top, hr.height - 460))) + 'px'; pop.style.right = (hr.right - r.left + 8) + 'px';
+  const off = e => { if (!pop.contains(e.target) && !anchor.contains(e.target)) { pop.remove(); document.removeEventListener('pointerdown', off, true); } };
+  close.addEventListener('click', () => pop.remove());
+  pop.addEventListener('keydown', e => { if (e.key === 'Escape') { e.stopPropagation(); pop.remove(); } });
+  setTimeout(() => document.addEventListener('pointerdown', off, true)); grid.querySelector('.on, .bw-cell')?.focus();
+  drawBooklet(); host.append(pop);
+}
 function drawBooklet() {
   const cv = $('bw-canvas'), wrap = cv.parentElement, pg = bk.pages[bk.page];
   $('bw-pages').textContent = bk.pages.length ? `${bk.page + 1} / ${bk.pages.length}` : '–';
@@ -1596,15 +1657,17 @@ function drawBooklet() {
     const dot = document.createElement('span'); dot.className = 'bw-dot'; dot.style.background = BK_COLORS[it.step % BK_COLORS.length]; dot.title = `Step ${it.step + 1}`;
     const st = document.createElement('input'); st.type = 'number'; st.className = 'num bw-step'; st.min = 1; st.value = it.step + 1; st.title = 'The step it belongs to';
     st.addEventListener('change', () => { it.step = Math.max(0, (+st.value || 1) - 1); drawBooklet(); });
-    const sel = document.createElement('select'); sel.className = 'bw-part';
-    const none = document.createElement('option'); none.value = ''; none.textContent = 'Not a part (an assembly, a photo…)'; sel.append(none);
-    const listed = new Set();
-    for (const m of (it.matches || []).slice(0, 8)) { const o = document.createElement('option'); o.value = m.key; o.textContent = `${bkName(m.key)} (${Math.round(m.iou * 100)}%)`; sel.append(o); listed.add(m.key); }
-    for (const m of liveParts()) if (!listed.has(m.uuid) && !m.userData.part.grower) { const o = document.createElement('option'); o.value = m.uuid; o.textContent = m.name; sel.append(o); }
-    sel.value = it.part || '';
-    sel.addEventListener('change', () => { it.part = sel.value || null; it.chosen = true; it.unsure = false; if (it.part) for (const o of bk.items) if (o !== it && o.part === it.part && !o.chosen) o.part = null; it.match = (it.matches || []).find(m => m.key === it.part) || null; drawBooklet(); });
+    // the part it's matched to, drawn the way round the booklet draws it, to compare with the box; click to change it
+    const pick = document.createElement('button'); pick.type = 'button'; pick.className = 'bw-pick'; pick.title = 'Which part this drawing shows: click to pick another';
+    const img = document.createElement('img'); img.alt = ''; img.src = it.part ? partThumb(it.part, it.match) : '';
+    if (!it.part) img.classList.add('none');
+    const nm = document.createElement('span'); nm.className = 'bw-name';
+    nm.innerHTML = it.part ? `<b></b><small>${it.unsure ? 'a guess: check it' : it.chosen ? 'your pick' : `${Math.round((it.match?.iou || 0) * 100)}% fit`}</small>` : '<b>Not a part</b><small>an assembly, a photo…</small>';
+    if (it.part) nm.querySelector('b').textContent = bkName(it.part);
+    pick.append(img, nm); pick.addEventListener('click', e => { e.stopPropagation(); bk.sel = i; bookletPicker(it, pick); });
     const x = document.createElement('button'); x.type = 'button'; x.className = 'icon-btn'; x.textContent = '×'; x.title = 'Not a drawing: forget this box';
     x.addEventListener('click', e => { e.stopPropagation(); bk.items.splice(i, 1); bk.sel = -1; drawBooklet(); });
+    const sel = pick;
     row.append(dot, st, sel, x); row.addEventListener('click', e => { if (e.target === row || e.target === dot) { bk.sel = i; drawBooklet(); } });
     list.append(row);
   }
@@ -9108,4 +9171,4 @@ $('set-smooth-n').value = $('set-smooth').value; SLIDERS.forEach(syncSlider);   
 renderer.setAnimationLoop(() => { stepGlide(); orbit.update(); fitClipPlanes(); if (sec.on || sec.helpers.size) updateSection(); updateSkeleton(); updateMatView(); renderer.render(scene, camera); navCube.render(); });
 window.__kbReady = true; document.getElementById('kb-boot')?.remove();          // started: no failure notice
 // automated tests only (a query string never reaches the page inside claude.ai)
-if (new URLSearchParams(location.search).has('kbtest')) { window.__kb = { THREE, get camera() { return camera; }, setOrtho, get refs() { return refs; }, rebuildRefs, silhouette, refMask, poseFigures, overlap, orbit, scene, liveParts, renderer, tc, proxy, get links() { return links; }, jointOf, solveLinks, get sprues() { return sprues; }, get kit() { return kit; }, get magnets() { return magnets; }, cutMagnetHoles, get connSel() { return connSel; }, faceAxes, get dirPick() { return dirPick; }, eigenSym3, topoOf, get rp() { return rp; }, get oz() { return oz; }, glueOns, ensureStack, evalStack, newModId, partById, afterHierarchyChange, undo, get MAT() { return MAT; }, bk, drawnRotation, silhouetteBank, Booklet }; }
+if (new URLSearchParams(location.search).has('kbtest')) { window.__kb = { THREE, get camera() { return camera; }, setOrtho, get refs() { return refs; }, rebuildRefs, silhouette, refMask, poseFigures, overlap, orbit, scene, liveParts, renderer, tc, proxy, get links() { return links; }, jointOf, solveLinks, get sprues() { return sprues; }, get kit() { return kit; }, get magnets() { return magnets; }, cutMagnetHoles, get connSel() { return connSel; }, faceAxes, get dirPick() { return dirPick; }, eigenSym3, topoOf, get rp() { return rp; }, get oz() { return oz; }, glueOns, ensureStack, evalStack, newModId, partById, afterHierarchyChange, undo, get MAT() { return MAT; }, bk, drawnRotation, silhouetteBank, Booklet, partThumb }; }
