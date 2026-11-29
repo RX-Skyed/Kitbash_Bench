@@ -1477,31 +1477,54 @@ async function startLucky(op) {
 // step with Lucky, preferring the fit that turns the parts the way the booklet shows them. No AI: outlines and
 // shading against the paper, ruled lines for the steps, and each part's outline from 300 directions.
 // ---------------------------------------------------------------------------
-const bk = { pages: [], info: [], items: [], bank: null, bankKey: '', page: 0, sel: -1, drag: null, building: false, stop: false };
+const bk = { pages: [], info: [], items: [], bubbleArea: new Map(), bank: null, bankKey: '', page: 0, sel: -1, drag: null, building: false, stop: false };
 const BK_COLORS = ['#e8a33d', '#5fbf8f', '#6aa6e8', '#d46ad4', '#e86a6a', '#b8c94a', '#4ac9c9', '#c98a4a'];
 /** Each loaded part's outline from 300 directions (in its own frame), drawn small with a second renderer. */
+/** A renderer for drawing parts the way the booklets do: light grey, lit from the upper left with a weak fill. */
+function bookletRenderer(S) {
+  const r = new THREE.WebGLRenderer({ antialias: false, alpha: true, preserveDrawingBuffer: true }); r.setSize(S, S, false); r.setClearColor(0xffffff, 0);
+  const sc = new THREE.Scene(), cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.01, 1000);
+  const key = new THREE.DirectionalLight('#ffffff', 2.4); key.position.set(-1, 1, 1); const fill = new THREE.DirectionalLight('#ffffff', 0.7); fill.position.set(1, -0.5, 1);
+  cam.add(key, fill, key.target, fill.target); key.target.position.set(0, 0, -1); fill.target.position.set(0, 0, -1);
+  sc.add(cam, new THREE.AmbientLight('#ffffff', 0.55));
+  const mat = new THREE.MeshStandardMaterial({ color: '#c4c4c4', roughness: 0.85, metalness: 0, side: THREE.DoubleSide });
+  const px = new Uint8Array(S * S * 4), mask = new Uint8Array(S * S), grey = new Float32Array(S * S);
+  let mesh = null, cur = null;
+  const geomOf = m => { const g = m.geometry; if (g.attributes.normal) return g; if (!g.userData.bkNormals) { const c = g.clone(); c.computeVertexNormals(); g.userData.bkNormals = c; } return g.userData.bkNormals; };
+  return {
+    load(m) { if (cur === m) return; if (mesh) sc.remove(mesh); const g = geomOf(m); g.computeBoundingSphere(); mesh = new THREE.Mesh(g, mat); sc.add(mesh); cur = m; this.c = g.boundingSphere.center.clone(); this.R = g.boundingSphere.radius; },
+    /** Draw it seen along `dir` with `up` (or from the turn q), into mask and grey (rows running down the picture). */
+    draw({ dir, up, q }) {
+      const R = this.R, c = this.c; cam.left = cam.bottom = -R; cam.right = cam.top = R; cam.near = 0.01; cam.far = R * 10; cam.updateProjectionMatrix();
+      if (q) { cam.quaternion.copy(q); cam.position.copy(V(0, 0, 4 * R).applyQuaternion(q).add(c)); }
+      else { cam.up.set(...up); cam.position.set(c.x + dir[0] * R * 4, c.y + dir[1] * R * 4, c.z + dir[2] * R * 4); cam.lookAt(c); }
+      cam.updateMatrixWorld(); r.render(sc, cam); const gl = r.getContext(); gl.readPixels(0, 0, S, S, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) { const o = ((S - 1 - y) * S + x) * 4, i = y * S + x; mask[i] = px[o + 3] > 127 ? 1 : 0; grey[i] = mask[i] ? px[o] : 255; }
+      return { mask, grey, S, mmPerPx: 2 * R / S };
+    },
+    dispose() { r.dispose(); r.forceContextLoss?.(); },
+  };
+}
+/**
+ * Each loaded part from 300 directions, drawn the booklet's way and described for matching (outline and shading
+ * lines on rings, see booklet.js), with its size in millimetres. Kept until the parts change.
+ */
 async function silhouetteBank(progress) {
   const list = liveParts().filter(m => isVisibleChain(m) && !m.userData.part.grower), key = list.map(m => m.userData.part.geomKey).join('|');
   if (bk.bank && bk.bankKey === key) return bk.bank;
-  const S = 96, r = new THREE.WebGLRenderer({ antialias: false, preserveDrawingBuffer: true }); r.setSize(S, S, false); r.setClearColor(0x000000, 1);
-  const sc = new THREE.Scene(), cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.01, 1000), mat = new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide });
-  const dirs = Booklet.sphereDirs(300), px = new Uint8Array(S * S * 4), mask = new Uint8Array(S * S), out = [];
+  const S = 96, rr = bookletRenderer(S), dirs = Booklet.sphereDirs(300), out = [];
   for (let k = 0; k < list.length; k++) {
-    const m = list[k], g = m.geometry; g.computeBoundingSphere(); const c = g.boundingSphere.center, R = g.boundingSphere.radius;
-    const mesh = new THREE.Mesh(g, mat); sc.add(mesh); const views = [];
-    cam.left = cam.bottom = -R; cam.right = cam.top = R; cam.near = 0.01; cam.far = R * 10; cam.updateProjectionMatrix();
+    const m = list[k], views = []; rr.load(m);
     for (const d of dirs) {
-      cam.up.set(0, 0, 1); if (Math.abs(d[2]) > 0.95) cam.up.set(0, 1, 0);
-      cam.position.set(c.x + d[0] * R * 4, c.y + d[1] * R * 4, c.z + d[2] * R * 4); cam.lookAt(c); cam.updateMatrixWorld();
-      r.render(sc, cam); const gl = r.getContext(); gl.readPixels(0, 0, S, S, gl.RGBA, gl.UNSIGNED_BYTE, px);
-      for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) mask[y * S + x] = px[((S - 1 - y) * S + x) * 4] > 127 ? 1 : 0;     // picture rows run down
-      views.push({ ...Booklet.canon(mask, S, S, 0), dir: d, up: cam.up.toArray() });
+      const up = Math.abs(d[2]) > 0.95 ? [0, 1, 0] : [0, 0, 1], pic = rr.draw({ dir: d, up });
+      const shape = Booklet.shapeOf(pic.mask, pic.grey, S, S);
+      views.push({ shape, rmm: shape ? shape.radius * pic.mmPerPx : 0, dir: d, up });
       if (views.length % 25 === 0) { progress?.((k + views.length / dirs.length) / list.length, `Learning what ${m.name} looks like…`); await nextFrame(); }
     }
-    sc.remove(mesh); out.push({ key: m.uuid, views, size: R });
+    out.push({ key: m.uuid, views, size: rr.R });
     progress?.((k + 1) / list.length, `Learning what ${m.name} looks like…`); await nextFrame();
   }
-  r.dispose(); r.forceContextLoss?.();
+  rr.dispose();
   bk.bank = out; bk.bankKey = key; return out;
 }
 /** Which way a matched drawing shows its part: part frame → the drawing's camera (x right, y up, z towards you). */
@@ -1526,7 +1549,7 @@ async function openBooklet(files) {
 /** Match every drawing found against the loaded parts, and number the steps across the booklet. */
 async function readBooklet(progress) {
   if (!liveParts().length) { toast('Load the parts first, then the booklet: it matches the drawings to them.', 'bad'); }
-  const bank = liveParts().length ? await silhouetteBank((f, t) => progress?.(f * 0.6, t)) : [];
+  const bank = liveParts().length ? await silhouetteBank((f, t) => progress?.(f * 0.5, t)) : [];
   bk.items = bk.items.filter(it => it.manual);           // boxes you drew stay; the found ones are found again
   let step = 0, model = 0;
   // where the instructions start: the first title bar (a model's name) on a page that isn't a photo; the cover, the
@@ -1534,40 +1557,102 @@ async function readBooklet(progress) {
   const photo = p => bk.info[p].tone > 0.38, p0 = bk.info.findIndex((inf, p) => !photo(p) && inf.titles.length);
   const skip = (p, d) => photo(p) || (p0 >= 0 && (p < p0 || (p === p0 && d.y1 <= bk.info[p0].titles[0].y1)));
   for (let p = 0; p < bk.pages.length; p++) {
-    const inf = bk.info[p], found = inf.drawings.filter(d => !skip(p, d)).map(d => ({ ...d, page: p })), mine = bk.items.filter(it => it.page === p);
-    const all = [...found.filter(d => !mine.some(m => overlapBox(m, d) > 0.5)), ...mine], st = Booklet.stepsOf(bk.pages[p], all, inf.seps, step);
-    all.forEach((d, i) => { d.step = st.steps[i]; d.model = model + inf.titles.filter(t => t.y1 < d.y0).length; });
+    const inf = bk.info[p], page = bk.pages[p], mine = bk.items.filter(it => it.page === p);
+    let found = [];
+    if (!photo(p) && !(p0 >= 0 && p < p0)) {
+      // the printed part numbers, and the drawing each one labels; drawings with no number are the model so far
+      // (shown faint, left out unless you pick a part for one)
+      const nums = Booklet.findNumbers(page).filter(n => !skip(p, n));
+      const parts = nums.length ? Booklet.findParts(page, nums).filter(d => !skip(p, d)) : [];
+      found = parts.map(d => ({ ...d, page: p }));
+      const rest = inf.drawings.filter(d => !skip(p, d) && !parts.some(q => overlapBox(q, d) > 0.3)).map(d => ({ ...d, page: p, result: parts.length > 0 }));
+      found.push(...rest);
+    }
+    const all = [...found.filter(d => !mine.some(m => overlapBox(m, d) > 0.5)), ...mine], st = Booklet.stepsOf(page, all, inf.seps, step);
+    // speech bubbles: which bubbles each drawing is in (innermost first)
+    const bubs = photo(p) || (p0 >= 0 && p < p0) ? [] : Booklet.findBubbles(page).filter(b => !skip(p, b)); inf.bubbles = bubs;
+    bubs.forEach((b, i) => bk.bubbleArea.set(`${p}:${i}`, b.area));
+    for (const d of all) { const cx = (d.x0 + d.x1) / 2, cy = (d.y0 + d.y1) / 2; d.bub = bubs.map((b, i) => [b, i]).filter(([b]) => cx > b.x0 && cx < b.x1 && cy > b.y0 && cy < b.y1).map(([, i]) => `${p}:${i}`); }
+    // the step boxes (1a, 1b…) when the page has them; otherwise the panels in reading order
+    const marks = photo(p) || (p0 >= 0 && p < p0) ? [] : Booklet.findStepMarkers(page).filter(m => !skip(p, m) && m.num); inf.marks = marks;
+    all.forEach((d, i) => { d.model = model + inf.titles.filter(t => t.y1 < d.y0).length; const o = marks.length ? Booklet.stepOfMarkers(marks, d) : null;
+      d.stepLabel = o ? o.label : ''; d.stepKey = o ? [d.model, o.num, o.letter ? o.letter.charCodeAt(0) - 96 : 0, 0] : [d.model, 1000, p, st.steps[i]]; });
     if (!photo(p) && (p0 < 0 || p >= p0)) model += inf.titles.length;
-    for (const d of all) if (!d.matches && bank.length) d.matches = Booklet.matchMask(bank, d.mask, d.x1 - d.x0, d.y1 - d.y0);
+    for (const d of all) if (!d.matches && bank.length) { const sh = Booklet.drawingShape(page, d); d.rpx = sh?.radius || 0; d.matches = sh ? Booklet.matchShape(bank, sh).map(m => ({ ...m, iou: m.sim })) : []; }
     bk.items = [...bk.items.filter(it => it.page !== p), ...all]; step += st.count;
-    progress?.(0.6 + 0.4 * (p + 1) / bk.pages.length, `Matching the drawings on page ${p + 1}…`); await nextFrame();
+    progress?.(0.5 + 0.2 * (p + 1) / bk.pages.length, `Matching the drawings on page ${p + 1}…`); await nextFrame();
   }
+  // number the steps across the whole booklet, in the order a builder follows them
+  const cmp = (a, b) => { for (let i = 0; i < 4; i++) if (a[i] !== b[i]) return a[i] - b[i]; return 0; };
+  const keys = [...new Map(bk.items.filter(d => d.stepKey).map(d => [d.stepKey.join(','), d.stepKey])).values()].sort(cmp), idx = new Map(keys.map((k, i) => [k.join(','), i]));
+  for (const d of bk.items) if (d.stepKey) d.step = idx.get(d.stepKey.join(','));
+  sizeScores();
+  if (bank.length) await shadedReorder(bank, (f, t) => progress?.(0.7 + 0.3 * f, t));
   assignParts();
 }
 /**
- * Each loaded part is drawn once as a loose part (later drawings show it already on the model), so the drawings and
- * parts are paired off best first: the surest pair is settled, then the next among what's left. A booklet drawing
- * of a part you didn't load then stays unmatched rather than taking the nearest-looking one.
+ * The drawn size counts too: the drawings on a page share roughly one scale (pixels per millimetre), so a tiny
+ * head is unlikely to be a big torso. Each candidate's score becomes likeness × (0.75 + 0.25 × how well its size
+ * fits the page's scale) (Kit Assembler's rule).
  */
+function sizeScores() {
+  const its = bk.items.filter(it => it.matches?.length && it.rpx), best = it => it.matches[0].rmm ? it.rpx / it.matches[0].rmm : 0;
+  const med = a => { const v = a.filter(x => x > 0).sort((p, q) => p - q); return v.length ? v[v.length >> 1] : 0; };
+  const overall = med(its.filter(it => !it.result).map(best));
+  for (const it of its) {
+    const same = its.filter(o => o.page === it.page && !o.result), scale = same.length >= 3 ? med(same.map(best)) : overall;
+    for (const m of it.matches) {
+      const ratio = m.rmm ? it.rpx / m.rmm : 0, fit = ratio && scale ? Math.exp(-((Math.log(ratio / scale)) ** 2)) : 0;
+      m.size = fit; m.iou = m.sim * (0.75 + 0.25 * fit);
+    }
+    it.matches.sort((a, b) => b.iou - a.iou);
+  }
+}
+/**
+ * The second look: each drawing's best few parts drawn shaded the way the booklet shades them, turned as matched
+ * (and a few degrees either way), and compared with the drawing's own shading. It re-orders the close calls (it
+ * counts 15%, the outline the rest).
+ */
+async function shadedReorder(bank, progress) {
+  const its = bk.items.filter(it => it.matches?.length && !it.result), rr = bookletRenderer(128), TOP = 6, STEP = 8 * Math.PI / 180;
+  const turns = [new THREE.Quaternion()]; for (const ax of [V(1, 0, 0), V(0, 1, 0), V(0, 0, 1)]) for (const sg of [-1, 1]) turns.push(new THREE.Quaternion().setFromAxisAngle(ax, sg * STEP));
+  for (let k = 0; k < its.length; k++) {
+    const it = its[k], drawn = Booklet.drawingShade(bk.pages[it.page], it);
+    if (drawn) for (const m of it.matches.slice(0, TOP)) {
+      const part = partById(m.key), Rd = part && drawnRotation(bank, { part: m.key, match: m }); if (!Rd) continue;
+      rr.load(part); const q0 = new THREE.Quaternion().setFromRotationMatrix(Rd.clone().transpose()); let best = 0;
+      for (const t of turns) { const pic = rr.draw({ q: q0.clone().multiply(t) }), sh = Booklet.shadeNorm(pic.mask, pic.grey, pic.S, pic.S); if (sh) best = Math.max(best, Booklet.shadeLikeness(drawn, sh)); }
+      m.shade = best;
+    }
+    for (const m of it.matches) m.iou = 0.85 * m.iou + 0.15 * (m.shade || 0);   // the ones not drawn shaded fall behind, as they should
+    it.matches.sort((a, b) => b.iou - a.iou);
+    progress?.((k + 1) / its.length, 'Comparing the shading of the close calls…'); await nextFrame();
+  }
+  rr.dispose();
+}
+
 function assignParts() {
-  const used = new Set(bk.items.filter(it => it.chosen && it.part).map(it => it.part)), pairs = [];
-  // how sure: a part's outline should fit this drawing clearly better than the other parts' do (a drawing of an
-  // assembly, or a plain slab, fits them all about as well), so its lead over the typical part counts as much as the fit
-  for (const it of bk.items) { if (it.chosen) continue; it.part = null; it.unsure = false; it.match = it.matches?.[0] || null; const ms = it.matches || [];
-    const med = ms.length ? ms[Math.floor(ms.length / 2)].iou : 0;       // a plain blob (a base, a slab) fits every part fairly well
-    ms.forEach(m => { const lead = m.iou - med;
-      if (m.iou >= 0.55) pairs.push({ it, m, lead, sure: m.iou + 1.5 * lead }); }); }
-  // every loaded part is somewhere in the booklet, so each gets its likeliest drawing; the unsure ones are shown
-  // dashed, for you to check
+  // how sure (Kit Assembler's confidences): a candidate whose mismatch (1 − score) is k times the best one's gets
+  // e^(−3(k − 1)) of its weight, shared out to add up to 1 per drawing, and likewise per part across the drawings
+  const used = new Set(bk.items.filter(it => it.chosen && it.part).map(it => it.part)), live = bk.items.filter(it => !it.chosen && !it.result && it.matches?.length);
+  const conf = list => { const mis = list.map(x => Math.max(1 - x, 0.005)), lo = Math.min(...mis), wts = mis.map(v => Math.exp(-3 * (v / lo - 1))), s = wts.reduce((a, b) => a + b, 0); return wts.map(v => v / s); };
+  const colOf = new Map();
+  for (const it of live) for (const m of it.matches) { if (!colOf.has(m.key)) colOf.set(m.key, []); colOf.get(m.key).push({ it, m }); }
+  for (const [, list] of colOf) conf(list.map(o => o.m.iou)).forEach((c, k) => { list[k].m.colConf = c; });
+  const pairs = [];
+  for (const it of bk.items) if (!it.chosen) { it.part = null; it.unsure = false; it.match = it.matches?.[0] || null; }
+  for (const it of live) { const c = conf(it.matches.map(m => m.iou)); it.matches.forEach((m, k) => { m.conf = c[k]; m.margin = c[k] - (c[k === 0 ? 1 : 0] ?? 0); pairs.push({ it, m, sure: c[k] * (0.75 + 0.25 * (m.colConf ?? 1)) }); }); }
+  pairs.sort((a, b) => b.sure - a.sure);
+  const clear = ({ m }) => m.conf >= 0.5 && m.margin >= 0.2;
   // the clear ones first; then the guesses, kept to the models (title bars) the clear ones are in, since the parts
   // you loaded are most likely the ones for that model
-  pairs.sort((a, b) => b.sure - a.sure);
-  const CLEAR = 0.1, weight = new Map(), took = new Set(), tookIt = new Set();
-  for (const { it, m, lead } of pairs) if (lead >= CLEAR && !tookIt.has(it) && !took.has(m.key)) { tookIt.add(it); took.add(m.key); weight.set(it.model, (weight.get(it.model) || 0) + lead); }
+  const weight = new Map(), took = new Set(), tookIt = new Set();
+  for (const pr of pairs) if (clear(pr) && !tookIt.has(pr.it) && !took.has(pr.m.key)) { tookIt.add(pr.it); took.add(pr.m.key); weight.set(pr.it.model, (weight.get(pr.it.model) || 0) + pr.sure); }
+  if (!weight.size) { const t2 = new Set(), ti2 = new Set(); for (const pr of pairs) if (!ti2.has(pr.it) && !t2.has(pr.m.key)) { ti2.add(pr.it); t2.add(pr.m.key); weight.set(pr.it.model, (weight.get(pr.it.model) || 0) + pr.sure); } }
   const total = [...weight.values()].reduce((a, b) => a + b, 0), models = new Set([...weight].filter(([, w]) => w >= total / 3).map(([k]) => k));
   const ok = it => !models.size || models.has(it.model);
-  for (const { it, m, lead } of pairs) if (lead >= CLEAR && ok(it) && !it.part && !used.has(m.key)) { it.part = m.key; it.match = m; it.unsure = false; used.add(m.key); }
-  for (const { it, m } of pairs) if (ok(it) && !it.part && !used.has(m.key)) { it.part = m.key; it.match = m; it.unsure = true; used.add(m.key); }
+  for (const pr of pairs) if (clear(pr) && ok(pr.it) && !pr.it.part && !used.has(pr.m.key)) { pr.it.part = pr.m.key; pr.it.match = pr.m; pr.it.unsure = false; used.add(pr.m.key); }
+  for (const pr of pairs) if (ok(pr.it) && !pr.it.part && !used.has(pr.m.key) && pr.m.iou >= 0.5) { pr.it.part = pr.m.key; pr.it.match = pr.m; pr.it.unsure = true; used.add(pr.m.key); }
 }
 const overlapBox = (a, b) => { const ix = Math.max(0, Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0)), iy = Math.max(0, Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0)); return ix * iy / Math.min((a.x1 - a.x0) * (a.y1 - a.y0), (b.x1 - b.x0) * (b.y1 - b.y0)); };
 function bkName(uuid) { return partById(uuid)?.name || '?'; }
@@ -1603,7 +1688,7 @@ function bookletPicker(it, anchor) {
   { const t = document.createElement('canvas'); t.width = w; t.height = h; const tc = t.getContext('2d'), im = tc.createImageData(w, h);
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const s0 = ((it.y0 + y) * pg.w + it.x0 + x) * 4, d0 = (y * w + x) * 4; for (let j = 0; j < 4; j++) im.data[d0 + j] = pg.data[s0 + j]; }
     tc.putImageData(im, 0, 0); cv.getContext('2d').drawImage(t, 0, 0, cv.width, cv.height); }
-  const ht = document.createElement('div'); ht.innerHTML = `<b>Which part is this?</b><small>Step ${it.step + 1}. Each part is shown the way it would look in this drawing.</small>`;
+  const ht = document.createElement('div'); ht.innerHTML = `<b>Which part is this?</b><small>Step ${it.stepLabel || it.step + 1}. Each part is shown the way it would look in this drawing.</small>`;
   const close = document.createElement('button'); close.type = 'button'; close.className = 'icon-btn'; close.textContent = '×'; close.setAttribute('aria-label', 'Close');
   head.append(cv, ht, close); pop.append(head);
   const grid = document.createElement('div'); grid.className = 'bw-grid';
@@ -1640,11 +1725,15 @@ function drawBooklet() {
   const scale = Math.min(1, (wrap.clientWidth - 4) / pg.w); cv.width = Math.round(pg.w * scale); cv.height = Math.round(pg.h * scale); bk.scale = scale;
   const c = cv.getContext('2d'), img = new ImageData(new Uint8ClampedArray(pg.data), pg.w, pg.h), tmp = document.createElement('canvas'); tmp.width = pg.w; tmp.height = pg.h; tmp.getContext('2d').putImageData(img, 0, 0);
   c.drawImage(tmp, 0, 0, cv.width, cv.height);
+  for (const b of bk.info[bk.page]?.bubbles || []) {                     // speech bubbles: their parts are joined first
+    c.strokeStyle = '#d9a441'; c.lineWidth = 1.5; c.setLineDash([2, 4]); c.strokeRect(b.x0 * scale, b.y0 * scale, (b.x1 - b.x0) * scale, (b.y1 - b.y0) * scale); c.setLineDash([]);
+    c.font = '11px system-ui'; c.fillStyle = '#d9a441'; c.fillText('joined first', b.x0 * scale + 4, b.y1 * scale - 5);
+  }
   const items = bk.items.map((it, i) => ({ it, i })).filter(o => o.it.page === bk.page);
   for (const { it, i } of items) {
     const col = BK_COLORS[it.step % BK_COLORS.length], x = it.x0 * scale, y = it.y0 * scale, w = (it.x1 - it.x0) * scale, h = (it.y1 - it.y0) * scale;
     c.globalAlpha = it.part ? 1 : 0.45; c.strokeStyle = col; c.lineWidth = i === bk.sel ? 3 : 1.5; c.setLineDash(it.part && !it.unsure ? [] : [5, 4]); c.strokeRect(x, y, w, h); c.setLineDash([]);
-    const label = `${it.step + 1}${it.part ? ' · ' + bkName(it.part) + (it.unsure ? ' ?' : '') : ' · –'}`; c.font = '12px system-ui'; const tw = c.measureText(label).width + 8;
+    const label = `${it.stepLabel || it.step + 1}${it.n ? ' · #' + it.txt : ''}${it.part ? ' · ' + bkName(it.part) + (it.unsure ? ' ?' : '') : it.n ? ' · no part loaded?' : ' · –'}`; c.font = '12px system-ui'; const tw = c.measureText(label).width + 8;
     c.fillStyle = col; c.fillRect(x, Math.max(0, y - 16), tw, 16); c.fillStyle = '#111'; c.fillText(label, x + 4, Math.max(12, y - 4)); c.globalAlpha = 1;
   }
   if (bk.drag) { c.strokeStyle = '#fff'; c.setLineDash([4, 3]); c.strokeRect(bk.drag.x0 * scale, bk.drag.y0 * scale, (bk.drag.x1 - bk.drag.x0) * scale, (bk.drag.y1 - bk.drag.y0) * scale); c.setLineDash([]); }
@@ -1656,7 +1745,8 @@ function drawBooklet() {
     if (it.unsure) row.title = 'A guess: no part fits this drawing clearly better than the others. Check it.';
     const dot = document.createElement('span'); dot.className = 'bw-dot'; dot.style.background = BK_COLORS[it.step % BK_COLORS.length]; dot.title = `Step ${it.step + 1}`;
     const st = document.createElement('input'); st.type = 'number'; st.className = 'num bw-step'; st.min = 1; st.value = it.step + 1; st.title = 'The step it belongs to';
-    st.addEventListener('change', () => { it.step = Math.max(0, (+st.value || 1) - 1); drawBooklet(); });
+    st.addEventListener('change', () => { it.step = Math.max(0, (+st.value || 1) - 1); const same = bk.items.find(o => o !== it && o.step === it.step); it.stepLabel = same?.stepLabel || ''; drawBooklet(); });
+    if (it.stepLabel) st.title = `Step ${it.stepLabel} in the booklet (number ${it.step + 1} in order)`;
     // the part it's matched to, drawn the way round the booklet draws it, to compare with the box; click to change it
     const pick = document.createElement('button'); pick.type = 'button'; pick.className = 'bw-pick'; pick.title = 'Which part this drawing shows: click to pick another';
     const img = document.createElement('img'); img.alt = ''; img.src = it.part ? partThumb(it.part, it.match) : '';
@@ -1685,10 +1775,10 @@ function bookletMouse() {
       const i = bk.items.findIndex(it => it.page === bk.page && d.sx >= it.x0 && d.sx <= it.x1 && d.sy >= it.y0 && d.sy <= it.y1); bk.sel = i; drawBooklet(); return;
     }
     const cut = Booklet.cutBox(bk.pages[bk.page], d.x0, d.y0, d.x1, d.y1); if (!cut) { drawBooklet(); return; }
-    const bank = await silhouetteBank(); cut.page = bk.page; cut.matches = Booklet.matchMask(bank, cut.mask, cut.x1 - cut.x0, cut.y1 - cut.y0);
+    const bank = await silhouetteBank(); cut.page = bk.page; { const sh = Booklet.drawingShape(bk.pages[bk.page], cut); cut.rpx = sh?.radius || 0; cut.matches = sh ? Booklet.matchShape(bank, sh).map(m => ({ ...m, iou: m.sim })) : []; }
     // its step: the panel it's in, as for the found ones
     const inf = bk.info[bk.page], same = bk.items.filter(it => it.page === bk.page), first = Math.min(...same.map(it => it.step), Infinity);
-    const st = Booklet.stepsOf(bk.pages[bk.page], [...same, cut], inf.seps, Number.isFinite(first) ? first : 0); cut.step = st.steps[st.steps.length - 1]; cut.model = same[0]?.model ?? 0;
+    const st = Booklet.stepsOf(bk.pages[bk.page], [...same, cut], inf.seps, Number.isFinite(first) ? first : 0); cut.step = st.steps[st.steps.length - 1]; cut.model = same[0]?.model ?? 0; { const o = inf.marks?.length ? Booklet.stepOfMarkers(inf.marks, cut) : null, mate = o && bk.items.find(it => it.stepLabel === o.label && it.page === bk.page); if (mate) { cut.step = mate.step; cut.stepLabel = o.label; cut.model = mate.model; } } { const cx = (cut.x0 + cut.x1) / 2, cy = (cut.y0 + cut.y1) / 2; cut.bub = (inf.bubbles || []).map((b, i) => [b, i]).filter(([b]) => cx > b.x0 && cx < b.x1 && cy > b.y0 && cy < b.y1).map(([, i]) => `${bk.page}:${i}`); }
     bk.items = bk.items.filter(it => !(it.page === bk.page && overlapBox(it, cut) > 0.6)); bk.items.push(cut); { const m = cut.matches[0]; if (m && m.iou >= 0.5) { for (const o of bk.items) if (o !== cut && o.part === m.key && !o.chosen) o.part = null; cut.part = m.key; cut.match = m; cut.chosen = true; } } bk.sel = bk.items.length - 1; drawBooklet();
   });
 }
@@ -1707,11 +1797,38 @@ async function buildWholeThing() {
   const effort = LUCKY_EFFORT[$('lucky-effort').value] || 1, report = [], sizeOf = m => exactBox(m).getSize(V()).length();
   let model = null, modelNo = -1, joins = 0, tries = 0;
   const groupOf = m => subtreeParts(rootOf(m));
+  /** Lucky between p (with whatever's on it) and tgt's assembly; joins them if the fit is good. 'placed', 'poor' or 'stopped'. */
+  const tryJoin = async (p, tgt, k, its, force) => {
+    tries++; $('bw-status').textContent = `Step ${k + 1}: fitting ${p.name} to ${tgt.name}'s assembly…`;
+    const moving = groupOf(p), fixed = groupOf(tgt); let fits;
+    try { fits = await luckySearch(moving, fixed, effort, (f, t) => { $('bw-status').textContent = `Step ${k + 1}: ${p.name} → ${tgt.name}: ${t}`; }); }
+    catch (e) { if (e.message === 'stopped') { bk.stop = true; return 'stopped'; } console.warn(e); return 'poor'; }
+    if (!fits.length) return 'poor';
+    const pick = bookletPick(fits, p, fixed, its, bank), f = fits[pick];
+    if (!matchVerdict(luckyResult(f, pick)).good && !force) return 'poor';
+    const T = luckyResult(f, pick).T, root = rootOf(p); scene.updateMatrixWorld(true);
+    setWorld(root, T.clone().multiply(root.matrixWorld));
+    const joint = V(...f.joint), host = fixed.reduce((a, m) => worldBox(m).distanceToPoint(joint) < worldBox(a).distanceToPoint(joint) ? m : a, fixed[0]);
+    attach(root, host, defaultAttach(root, host), joint, V(...f.axis).normalize());
+    afterHierarchyChange(); joins++;
+    report.push(`${p.name} → ${host.name}${pick ? ` (guess ${pick + 1}, the way the booklet turns it)` : ''}`);
+    return 'placed';
+  };
   try {
     for (const k of order) {
       if (bk.stop) break;
       const its = steps.get(k), parts = [...new Map(its.map(it => [it.part, partById(it.part)])).values()].sort((a, b) => sizeOf(b) - sizeOf(a));
       if (its[0].model !== modelNo) { modelNo = its[0].model; model = null; }            // a new model starts
+      // speech bubbles first, the innermost first: the parts in one are joined to each other, and that piece then
+      // joins the rest of the step like a single part
+      const bubbles = [...new Set(its.flatMap(it => it.bub || []))].sort((a, b) => bk.bubbleArea.get(a) - bk.bubbleArea.get(b));
+      for (const b of bubbles) {
+        if (bk.stop) break;
+        const inside = [...new Map(its.filter(it => it.bub?.includes(b)).map(it => [it.part, partById(it.part)])).values()].sort((a, c) => sizeOf(c) - sizeOf(a));
+        if (inside.length < 2) continue;
+        const base = inside[0];
+        for (const p of inside.slice(1)) { if (bk.stop) break; if (rootOf(p) === rootOf(base)) continue; const r = await tryJoin(p, rootOf(base), k, its, false); if (r === 'poor') report.push(`${p.name}: didn't fit the other parts of its bubble`); }
+      }
       let stepBase = null;
       for (const p of parts) {
         if (bk.stop) break;
@@ -1720,23 +1837,9 @@ async function buildWholeThing() {
         const targets = [rootOf(model), ...(stepBase && rootOf(stepBase) !== rootOf(model) ? [rootOf(stepBase)] : [])];
         let placed = false;
         for (const tgt of targets) {
-          tries++; $('bw-status').textContent = `Step ${k + 1}: fitting ${p.name} to ${tgt.name}'s assembly…`;
-          const moving = groupOf(p), fixed = groupOf(tgt);
-          let fits;
-          try { fits = await luckySearch(moving, fixed, effort, (f, t) => { $('bw-status').textContent = `Step ${k + 1}: ${p.name} → ${tgt.name}: ${t}`; }); }
-          catch (e) { if (e.message === 'stopped') { bk.stop = true; break; } console.warn(e); continue; }
-          if (!fits.length) continue;
-          const pick = bookletPick(fits, p, fixed, its, bank), f = fits[pick];
-          const v = matchVerdict(luckyResult(f, pick));
-          if (!v.good && tgt !== targets[targets.length - 1]) continue;              // doesn't sit on the model: try its step mates
-          if (!v.good) break;
-          const T = luckyResult(f, pick).T, root = rootOf(p); scene.updateMatrixWorld(true);
-          setWorld(root, T.clone().multiply(root.matrixWorld));
-          const joint = V(...f.joint), host = fixed.reduce((a, m) => worldBox(m).distanceToPoint(joint) < worldBox(a).distanceToPoint(joint) ? m : a, fixed[0]);
-          attach(root, host, defaultAttach(root, host), joint, V(...f.axis).normalize());
-          afterHierarchyChange(); joins++; placed = true;
-          report.push(`${p.name} → ${host.name}${pick ? ` (guess ${pick + 1}, the way the booklet turns it)` : ''}`);
-          if (tgt !== rootOf(model)) stepBase = rootOf(p); break;
+          const r = await tryJoin(p, tgt, k, its, false);              // doesn't sit on the model: try its step mates
+          if (r === 'stopped') break;
+          if (r === 'placed') { placed = true; if (tgt !== rootOf(model)) stepBase = rootOf(p); break; }
         }
         if (!placed && !bk.stop) { stepBase = stepBase || rootOf(p); report.push(`${p.name}: no good fit found, left where it was`); }
       }
