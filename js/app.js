@@ -94,6 +94,7 @@ import {
   goldenPack,
 } from './math.js';
 import * as Lucky from './lucky.js';
+import * as Booklet from './booklet.js';
 const BVH = { INTERSECTED, NOT_INTERSECTED };
 
 THREE.BufferGeometry.prototype.computeBoundsTree = computeBoundsTree;
@@ -271,6 +272,34 @@ const skeleton = new THREE.LineSegments(new THREE.BufferGeometry(),
 skeleton.renderOrder = 998; scene.add(skeleton);
 
 const tc = new TransformControls(camera, renderer.domElement);
+// Turning with the X, Y or Z ring follows the mouse round the ring, as in Blender: the angle swept round the gizmo's
+// middle (three.js turns it by how far the mouse moves along a line instead, slowly when the gizmo is far away). When
+// the ring is seen almost edge-on there's no angle to sweep, so it falls back to the straight drag, made quicker.
+{
+  const move = tc.pointerMove.bind(tc), A = V(), S = V(), E = V(), Q = new THREE.Quaternion();
+  tc.pointerMove = function (pointer) {
+    move(pointer);
+    if (this.mode !== 'rotate' || !this.dragging || !['X', 'Y', 'Z'].includes(this.axis) || !this.object) return;
+    A.set(this.axis === 'X' ? 1 : 0, this.axis === 'Y' ? 1 : 0, this.axis === 'Z' ? 1 : 0);
+    const local = this.space === 'local', aw = A.clone(); if (local) aw.applyQuaternion(this.worldQuaternion);
+    let ang;
+    if (Math.abs(aw.dot(this.eye)) > 0.2) {
+      S.copy(this.pointStart).addScaledVector(aw, -aw.dot(this.pointStart)); E.copy(this.pointEnd).addScaledVector(aw, -aw.dot(this.pointEnd));
+      if (S.lengthSq() < 1e-12 || E.lengthSq() < 1e-12) return;
+      ang = Math.atan2(aw.dot(S.clone().cross(E)), S.dot(E));
+      // keep counting past half a turn: unwrap against the last angle
+      if (this._lastAng != null) { while (ang - this._lastAng > Math.PI) ang -= 2 * Math.PI; while (ang - this._lastAng < -Math.PI) ang += 2 * Math.PI; }
+    } else ang = this.rotationAngle * 2.5;
+    this._lastAng = ang;
+    if (this.rotationSnap) ang = Math.round(ang / this.rotationSnap) * this.rotationSnap;
+    this.rotationAngle = ang;
+    const o = this.object;
+    if (local) { o.quaternion.copy(this._quaternionStart).multiply(Q.setFromAxisAngle(A, ang)).normalize(); }
+    else { const ax = A.clone().applyQuaternion(this._parentQuaternionInv); o.quaternion.copy(Q.setFromAxisAngle(ax, ang)).multiply(this._quaternionStart).normalize(); }
+    this.dispatchEvent({ type: 'change' }); this.dispatchEvent({ type: 'objectChange' });
+  };
+  tc.addEventListener('mouseDown', () => { tc._lastAng = null; });
+}
 tc.setSize(0.8); scene.add(tc);
 // the square plane handles sit out from the corner (three.js puts them almost on top of where the arrows meet)
 { const gz = tc._gizmo || tc.children.find(c => c.isTransformControlsGizmo), out = 2.1;
@@ -1327,8 +1356,16 @@ function worldCopy(m) {
  * Every way `child` could sit on `fixed`, best first. The work is split between background helpers, one per
  * spare processor core; if the browser won't start them, it runs here in small steps instead.
  */
+/** Several parts as one soup, in world space (for searching with a whole assembly). */
+function worldCopyMany(list) {
+  const cs = list.map(worldCopy), n = cs.reduce((a, c) => a + c.pos.length, 0), pos = new Float32Array(n), idx = [];
+  let o = 0; for (const c of cs) { const base = o / 3; pos.set(c.pos, o); const src = c.idx || Uint32Array.from({ length: c.pos.length / 3 }, (_, i) => i); for (const k of src) idx.push(k + base); o += c.pos.length; }
+  return { pos, idx: Uint32Array.from(idx) };
+}
 async function luckySearch(child, fixed, effort, progress) {
-  const A = worldCopy(child), B = worldCopy(fixed), opts = { effort };
+  const many = x => Array.isArray(x), A = many(child) ? worldCopyMany(child) : worldCopy(child), B = many(fixed) ? worldCopyMany(fixed) : worldCopy(fixed), opts = { effort };
+  if (many(child)) child = { name: child.length > 1 ? `${child[0].name} and what's on it` : child[0].name };
+  if (many(fixed)) fixed = { name: fixed.length > 1 ? `${rootOf(fixed[0]).name}'s assembly` : fixed[0].name };
   let stopped = false, stopNow; const stopP = new Promise((_, rej) => { stopNow = () => rej(new Error('stopped')); });
   const phase = pr => Promise.race([pr, stopP]);
   const n = Math.max(1, Math.min((navigator.hardwareConcurrency || 4) - 1, navigator.deviceMemory && navigator.deviceMemory <= 4 ? 2 : 6));
@@ -1432,6 +1469,249 @@ async function startLucky(op) {
   const v = matchVerdict(b0);
   toast(!v.good ? `Best guess is loose: ${v.text}. Check the other guesses in Adjust.`
     : lead < 2 ? `Lucky? Maybe: ${v.text}, but guess 2 is close behind. Compare them in Adjust.` : `Feeling lucky: ${v.text}.`, v.good && lead >= 2 ? 'ok' : v.good ? '' : 'bad');
+}
+
+// ---------------------------------------------------------------------------
+// Build the whole thing: read the instruction booklet (a PDF, or pictures of its pages), find the part drawings in
+// each step, work out which loaded part each one is and which way it's drawn, and put the model together step by
+// step with Lucky, preferring the fit that turns the parts the way the booklet shows them. No AI: outlines and
+// shading against the paper, ruled lines for the steps, and each part's outline from 300 directions.
+// ---------------------------------------------------------------------------
+const bk = { pages: [], info: [], items: [], bank: null, bankKey: '', page: 0, sel: -1, drag: null, building: false, stop: false };
+const BK_COLORS = ['#e8a33d', '#5fbf8f', '#6aa6e8', '#d46ad4', '#e86a6a', '#b8c94a', '#4ac9c9', '#c98a4a'];
+/** Each loaded part's outline from 300 directions (in its own frame), drawn small with a second renderer. */
+async function silhouetteBank(progress) {
+  const list = liveParts().filter(m => isVisibleChain(m) && !m.userData.part.grower), key = list.map(m => m.userData.part.geomKey).join('|');
+  if (bk.bank && bk.bankKey === key) return bk.bank;
+  const S = 96, r = new THREE.WebGLRenderer({ antialias: false, preserveDrawingBuffer: true }); r.setSize(S, S, false); r.setClearColor(0x000000, 1);
+  const sc = new THREE.Scene(), cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.01, 1000), mat = new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide });
+  const dirs = Booklet.sphereDirs(300), px = new Uint8Array(S * S * 4), mask = new Uint8Array(S * S), out = [];
+  for (let k = 0; k < list.length; k++) {
+    const m = list[k], g = m.geometry; g.computeBoundingSphere(); const c = g.boundingSphere.center, R = g.boundingSphere.radius;
+    const mesh = new THREE.Mesh(g, mat); sc.add(mesh); const views = [];
+    cam.left = cam.bottom = -R; cam.right = cam.top = R; cam.near = 0.01; cam.far = R * 10; cam.updateProjectionMatrix();
+    for (const d of dirs) {
+      cam.up.set(0, 0, 1); if (Math.abs(d[2]) > 0.95) cam.up.set(0, 1, 0);
+      cam.position.set(c.x + d[0] * R * 4, c.y + d[1] * R * 4, c.z + d[2] * R * 4); cam.lookAt(c); cam.updateMatrixWorld();
+      r.render(sc, cam); const gl = r.getContext(); gl.readPixels(0, 0, S, S, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) mask[y * S + x] = px[((S - 1 - y) * S + x) * 4] > 127 ? 1 : 0;     // picture rows run down
+      views.push({ ...Booklet.canon(mask, S, S, 0), dir: d, up: cam.up.toArray() });
+      if (views.length % 25 === 0) { progress?.((k + views.length / dirs.length) / list.length, `Learning what ${m.name} looks like…`); await nextFrame(); }
+    }
+    sc.remove(mesh); out.push({ key: m.uuid, views, size: R });
+    progress?.((k + 1) / list.length, `Learning what ${m.name} looks like…`); await nextFrame();
+  }
+  r.dispose(); r.forceContextLoss?.();
+  bk.bank = out; bk.bankKey = key; return out;
+}
+/** Which way a matched drawing shows its part: part frame → the drawing's camera (x right, y up, z towards you). */
+function drawnRotation(bank, it) {
+  const P = bank.find(b => b.key === it.part), v = P?.views[it.match?.view]; if (!v) return null;
+  const z = V(...v.dir).normalize(), x = V(...v.up).cross(z).normalize(), y = z.clone().cross(x);
+  const C = new THREE.Matrix4().makeBasis(x, y, z).transpose();                       // rows: the camera's axes in the part's frame
+  return new THREE.Matrix4().makeRotationZ(-it.match.ang * Math.PI / 180).multiply(C);
+}
+async function openBooklet(files) {
+  if (!files?.length) return;
+  loading.show('Reading the booklet');
+  try {
+    bk.pages = await Booklet.loadPages([...files], 144, (f, t) => loading.set(f * 0.5, t));
+    bk.info = []; bk.items = [];
+    for (let i = 0; i < bk.pages.length; i++) { loading.set(0.5 + 0.2 * i / bk.pages.length, `Finding the parts on page ${i + 1}…`); await nextFrame(); bk.info.push(Booklet.findDrawings(bk.pages[i])); }
+    await readBooklet((f, t) => loading.set(0.7 + 0.3 * f, t));
+  } catch (e) { console.error(e); toast(`Couldn't read that booklet: ${e.message}`, 'bad'); }
+  finally { loading.hide(); }
+  bk.page = Math.max(0, bk.items.length ? bk.items[0].page : 0); bk.sel = -1; drawBooklet();
+}
+/** Match every drawing found against the loaded parts, and number the steps across the booklet. */
+async function readBooklet(progress) {
+  if (!liveParts().length) { toast('Load the parts first, then the booklet: it matches the drawings to them.', 'bad'); }
+  const bank = liveParts().length ? await silhouetteBank((f, t) => progress?.(f * 0.6, t)) : [];
+  bk.items = bk.items.filter(it => it.manual);           // boxes you drew stay; the found ones are found again
+  let step = 0, model = 0;
+  // where the instructions start: the first title bar (a model's name) on a page that isn't a photo; the cover, the
+  // painted photos and the key to the symbols above that bar are skipped
+  const photo = p => bk.info[p].tone > 0.38, p0 = bk.info.findIndex((inf, p) => !photo(p) && inf.titles.length);
+  const skip = (p, d) => photo(p) || (p0 >= 0 && (p < p0 || (p === p0 && d.y1 <= bk.info[p0].titles[0].y1)));
+  for (let p = 0; p < bk.pages.length; p++) {
+    const inf = bk.info[p], found = inf.drawings.filter(d => !skip(p, d)).map(d => ({ ...d, page: p })), mine = bk.items.filter(it => it.page === p);
+    const all = [...found.filter(d => !mine.some(m => overlapBox(m, d) > 0.5)), ...mine], st = Booklet.stepsOf(bk.pages[p], all, inf.seps, step);
+    all.forEach((d, i) => { d.step = st.steps[i]; d.model = model + inf.titles.filter(t => t.y1 < d.y0).length; });
+    if (!photo(p) && (p0 < 0 || p >= p0)) model += inf.titles.length;
+    for (const d of all) if (!d.matches && bank.length) d.matches = Booklet.matchMask(bank, d.mask, d.x1 - d.x0, d.y1 - d.y0);
+    bk.items = [...bk.items.filter(it => it.page !== p), ...all]; step += st.count;
+    progress?.(0.6 + 0.4 * (p + 1) / bk.pages.length, `Matching the drawings on page ${p + 1}…`); await nextFrame();
+  }
+  assignParts();
+}
+/**
+ * Each loaded part is drawn once as a loose part (later drawings show it already on the model), so the drawings and
+ * parts are paired off best first: the surest pair is settled, then the next among what's left. A booklet drawing
+ * of a part you didn't load then stays unmatched rather than taking the nearest-looking one.
+ */
+function assignParts() {
+  const used = new Set(bk.items.filter(it => it.chosen && it.part).map(it => it.part)), pairs = [];
+  // how sure: a part's outline should fit this drawing clearly better than the other parts' do (a drawing of an
+  // assembly, or a plain slab, fits them all about as well), so its lead over the typical part counts as much as the fit
+  for (const it of bk.items) { if (it.chosen) continue; it.part = null; it.unsure = false; it.match = it.matches?.[0] || null; const ms = it.matches || [];
+    const med = ms.length ? ms[Math.floor(ms.length / 2)].iou : 0;       // a plain blob (a base, a slab) fits every part fairly well
+    ms.forEach(m => { const lead = m.iou - med;
+      if (m.iou >= 0.55) pairs.push({ it, m, lead, sure: m.iou + 1.5 * lead }); }); }
+  // every loaded part is somewhere in the booklet, so each gets its likeliest drawing; the unsure ones are shown
+  // dashed, for you to check
+  // the clear ones first; then the guesses, kept to the models (title bars) the clear ones are in, since the parts
+  // you loaded are most likely the ones for that model
+  pairs.sort((a, b) => b.sure - a.sure);
+  const CLEAR = 0.1, weight = new Map(), took = new Set(), tookIt = new Set();
+  for (const { it, m, lead } of pairs) if (lead >= CLEAR && !tookIt.has(it) && !took.has(m.key)) { tookIt.add(it); took.add(m.key); weight.set(it.model, (weight.get(it.model) || 0) + lead); }
+  const total = [...weight.values()].reduce((a, b) => a + b, 0), models = new Set([...weight].filter(([, w]) => w >= total / 3).map(([k]) => k));
+  const ok = it => !models.size || models.has(it.model);
+  for (const { it, m, lead } of pairs) if (lead >= CLEAR && ok(it) && !it.part && !used.has(m.key)) { it.part = m.key; it.match = m; it.unsure = false; used.add(m.key); }
+  for (const { it, m } of pairs) if (ok(it) && !it.part && !used.has(m.key)) { it.part = m.key; it.match = m; it.unsure = true; used.add(m.key); }
+}
+const overlapBox = (a, b) => { const ix = Math.max(0, Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0)), iy = Math.max(0, Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0)); return ix * iy / Math.min((a.x1 - a.x0) * (a.y1 - a.y0), (b.x1 - b.x0) * (b.y1 - b.y0)); };
+function bkName(uuid) { return partById(uuid)?.name || '?'; }
+function drawBooklet() {
+  const cv = $('bw-canvas'), wrap = cv.parentElement, pg = bk.pages[bk.page];
+  $('bw-pages').textContent = bk.pages.length ? `${bk.page + 1} / ${bk.pages.length}` : '–';
+  $('bw-build').disabled = !bk.items.some(it => it.part) || bk.building;
+  if (!pg) { cv.width = wrap.clientWidth || 600; cv.height = 300; const c = cv.getContext('2d'); c.fillStyle = '#1b2025'; c.fillRect(0, 0, cv.width, cv.height); c.fillStyle = '#8d969e'; c.font = '14px system-ui'; c.fillText('Open the instruction booklet (a PDF, or pictures of its pages).', 20, 40); $('bw-list').innerHTML = ''; return; }
+  const scale = Math.min(1, (wrap.clientWidth - 4) / pg.w); cv.width = Math.round(pg.w * scale); cv.height = Math.round(pg.h * scale); bk.scale = scale;
+  const c = cv.getContext('2d'), img = new ImageData(new Uint8ClampedArray(pg.data), pg.w, pg.h), tmp = document.createElement('canvas'); tmp.width = pg.w; tmp.height = pg.h; tmp.getContext('2d').putImageData(img, 0, 0);
+  c.drawImage(tmp, 0, 0, cv.width, cv.height);
+  const items = bk.items.map((it, i) => ({ it, i })).filter(o => o.it.page === bk.page);
+  for (const { it, i } of items) {
+    const col = BK_COLORS[it.step % BK_COLORS.length], x = it.x0 * scale, y = it.y0 * scale, w = (it.x1 - it.x0) * scale, h = (it.y1 - it.y0) * scale;
+    c.globalAlpha = it.part ? 1 : 0.45; c.strokeStyle = col; c.lineWidth = i === bk.sel ? 3 : 1.5; c.setLineDash(it.part && !it.unsure ? [] : [5, 4]); c.strokeRect(x, y, w, h); c.setLineDash([]);
+    const label = `${it.step + 1}${it.part ? ' · ' + bkName(it.part) + (it.unsure ? ' ?' : '') : ' · –'}`; c.font = '12px system-ui'; const tw = c.measureText(label).width + 8;
+    c.fillStyle = col; c.fillRect(x, Math.max(0, y - 16), tw, 16); c.fillStyle = '#111'; c.fillText(label, x + 4, Math.max(12, y - 4)); c.globalAlpha = 1;
+  }
+  if (bk.drag) { c.strokeStyle = '#fff'; c.setLineDash([4, 3]); c.strokeRect(bk.drag.x0 * scale, bk.drag.y0 * scale, (bk.drag.x1 - bk.drag.x0) * scale, (bk.drag.y1 - bk.drag.y0) * scale); c.setLineDash([]); }
+  // the list beside it
+  const list = $('bw-list'); list.innerHTML = '';
+  if (!items.length) { list.innerHTML = '<p class="note">No part drawings found on this page. Drag a box round one to add it.</p>'; }
+  for (const { it, i } of items) {
+    const row = document.createElement('div'); row.className = 'bw-row' + (i === bk.sel ? ' sel' : '') + (it.unsure ? ' unsure' : '');
+    if (it.unsure) row.title = 'A guess: no part fits this drawing clearly better than the others. Check it.';
+    const dot = document.createElement('span'); dot.className = 'bw-dot'; dot.style.background = BK_COLORS[it.step % BK_COLORS.length]; dot.title = `Step ${it.step + 1}`;
+    const st = document.createElement('input'); st.type = 'number'; st.className = 'num bw-step'; st.min = 1; st.value = it.step + 1; st.title = 'The step it belongs to';
+    st.addEventListener('change', () => { it.step = Math.max(0, (+st.value || 1) - 1); drawBooklet(); });
+    const sel = document.createElement('select'); sel.className = 'bw-part';
+    const none = document.createElement('option'); none.value = ''; none.textContent = 'Not a part (an assembly, a photo…)'; sel.append(none);
+    const listed = new Set();
+    for (const m of (it.matches || []).slice(0, 8)) { const o = document.createElement('option'); o.value = m.key; o.textContent = `${bkName(m.key)} (${Math.round(m.iou * 100)}%)`; sel.append(o); listed.add(m.key); }
+    for (const m of liveParts()) if (!listed.has(m.uuid) && !m.userData.part.grower) { const o = document.createElement('option'); o.value = m.uuid; o.textContent = m.name; sel.append(o); }
+    sel.value = it.part || '';
+    sel.addEventListener('change', () => { it.part = sel.value || null; it.chosen = true; it.unsure = false; if (it.part) for (const o of bk.items) if (o !== it && o.part === it.part && !o.chosen) o.part = null; it.match = (it.matches || []).find(m => m.key === it.part) || null; drawBooklet(); });
+    const x = document.createElement('button'); x.type = 'button'; x.className = 'icon-btn'; x.textContent = '×'; x.title = 'Not a drawing: forget this box';
+    x.addEventListener('click', e => { e.stopPropagation(); bk.items.splice(i, 1); bk.sel = -1; drawBooklet(); });
+    row.append(dot, st, sel, x); row.addEventListener('click', e => { if (e.target === row || e.target === dot) { bk.sel = i; drawBooklet(); } });
+    list.append(row);
+  }
+  const n = bk.items.filter(it => it.part).length, steps = new Set(bk.items.filter(it => it.part).map(it => it.step)).size;
+  const unsure = bk.items.filter(it => it.part && it.unsure).length;
+  $('bw-status').textContent = bk.building ? $('bw-status').textContent : `${bk.items.length} drawings found, ${n} matched to parts (${unsure ? `${unsure} of them guesses, dashed: check those` : 'all clear matches'}), in ${steps} steps.`;
+}
+function bookletMouse() {
+  const cv = $('bw-canvas'), at = e => { const r = cv.getBoundingClientRect(); return [(e.clientX - r.left) / bk.scale, (e.clientY - r.top) / bk.scale]; };
+  cv.addEventListener('pointerdown', e => { if (!bk.pages.length) return; const [x, y] = at(e); bk.drag = { sx: x, sy: y, x0: x, y0: y, x1: x, y1: y }; cv.setPointerCapture(e.pointerId); });
+  cv.addEventListener('pointermove', e => { if (!bk.drag) return; const [x, y] = at(e); Object.assign(bk.drag, { x0: Math.min(bk.drag.sx, x), y0: Math.min(bk.drag.sy, y), x1: Math.max(bk.drag.sx, x), y1: Math.max(bk.drag.sy, y) }); drawBooklet(); });
+  cv.addEventListener('pointerup', async e => {
+    const d = bk.drag; bk.drag = null; if (!d) return;
+    if (d.x1 - d.x0 < 12 || d.y1 - d.y0 < 12) {           // a click: pick the box under it
+      const i = bk.items.findIndex(it => it.page === bk.page && d.sx >= it.x0 && d.sx <= it.x1 && d.sy >= it.y0 && d.sy <= it.y1); bk.sel = i; drawBooklet(); return;
+    }
+    const cut = Booklet.cutBox(bk.pages[bk.page], d.x0, d.y0, d.x1, d.y1); if (!cut) { drawBooklet(); return; }
+    const bank = await silhouetteBank(); cut.page = bk.page; cut.matches = Booklet.matchMask(bank, cut.mask, cut.x1 - cut.x0, cut.y1 - cut.y0);
+    // its step: the panel it's in, as for the found ones
+    const inf = bk.info[bk.page], same = bk.items.filter(it => it.page === bk.page), first = Math.min(...same.map(it => it.step), Infinity);
+    const st = Booklet.stepsOf(bk.pages[bk.page], [...same, cut], inf.seps, Number.isFinite(first) ? first : 0); cut.step = st.steps[st.steps.length - 1]; cut.model = same[0]?.model ?? 0;
+    bk.items = bk.items.filter(it => !(it.page === bk.page && overlapBox(it, cut) > 0.6)); bk.items.push(cut); { const m = cut.matches[0]; if (m && m.iou >= 0.5) { for (const o of bk.items) if (o !== cut && o.part === m.key && !o.chosen) o.part = null; cut.part = m.key; cut.match = m; cut.chosen = true; } } bk.sel = bk.items.length - 1; drawBooklet();
+  });
+}
+/**
+ * Put it together: step by step, each step's parts join the model built so far (a new model starts under each title
+ * bar), the biggest first; a part that doesn't fit the model joins the other parts of its step instead (a
+ * sub-assembly, like a banner). Each join is a Lucky search between the part (with whatever's on it) and the
+ * assembly, and of its guesses the one turning the part most nearly the way the booklet draws it wins.
+ */
+async function buildWholeThing() {
+  if (bk.building) return;
+  const bank = await silhouetteBank(), steps = new Map();
+  for (const it of bk.items) { if (!it.part || !partById(it.part)) continue; const k = it.step; if (!steps.has(k)) steps.set(k, []); steps.get(k).push(it); }
+  const order = [...steps.keys()].sort((a, b) => a - b); if (!order.length) { toast('Nothing matched to a part yet.', 'bad'); return; }
+  const before = snapshot(); bk.building = true; bk.stop = false; drawBooklet();
+  const effort = LUCKY_EFFORT[$('lucky-effort').value] || 1, report = [], sizeOf = m => exactBox(m).getSize(V()).length();
+  let model = null, modelNo = -1, joins = 0, tries = 0;
+  const groupOf = m => subtreeParts(rootOf(m));
+  try {
+    for (const k of order) {
+      if (bk.stop) break;
+      const its = steps.get(k), parts = [...new Map(its.map(it => [it.part, partById(it.part)])).values()].sort((a, b) => sizeOf(b) - sizeOf(a));
+      if (its[0].model !== modelNo) { modelNo = its[0].model; model = null; }            // a new model starts
+      let stepBase = null;
+      for (const p of parts) {
+        if (bk.stop) break;
+        if (!model) { model = rootOf(p); stepBase = model; continue; }
+        if (rootOf(p) === rootOf(model)) { stepBase ||= model; continue; }
+        const targets = [rootOf(model), ...(stepBase && rootOf(stepBase) !== rootOf(model) ? [rootOf(stepBase)] : [])];
+        let placed = false;
+        for (const tgt of targets) {
+          tries++; $('bw-status').textContent = `Step ${k + 1}: fitting ${p.name} to ${tgt.name}'s assembly…`;
+          const moving = groupOf(p), fixed = groupOf(tgt);
+          let fits;
+          try { fits = await luckySearch(moving, fixed, effort, (f, t) => { $('bw-status').textContent = `Step ${k + 1}: ${p.name} → ${tgt.name}: ${t}`; }); }
+          catch (e) { if (e.message === 'stopped') { bk.stop = true; break; } console.warn(e); continue; }
+          if (!fits.length) continue;
+          const pick = bookletPick(fits, p, fixed, its, bank), f = fits[pick];
+          const v = matchVerdict(luckyResult(f, pick));
+          if (!v.good && tgt !== targets[targets.length - 1]) continue;              // doesn't sit on the model: try its step mates
+          if (!v.good) break;
+          const T = luckyResult(f, pick).T, root = rootOf(p); scene.updateMatrixWorld(true);
+          setWorld(root, T.clone().multiply(root.matrixWorld));
+          const joint = V(...f.joint), host = fixed.reduce((a, m) => worldBox(m).distanceToPoint(joint) < worldBox(a).distanceToPoint(joint) ? m : a, fixed[0]);
+          attach(root, host, defaultAttach(root, host), joint, V(...f.axis).normalize());
+          afterHierarchyChange(); joins++; placed = true;
+          report.push(`${p.name} → ${host.name}${pick ? ` (guess ${pick + 1}, the way the booklet turns it)` : ''}`);
+          if (tgt !== rootOf(model)) stepBase = rootOf(p); break;
+        }
+        if (!placed && !bk.stop) { stepBase = stepBase || rootOf(p); report.push(`${p.name}: no good fit found, left where it was`); }
+      }
+    }
+  } finally {
+    bk.building = false; pushUndo(before); afterHierarchyChange(); markDirty(); drawBooklet();
+    $('bw-status').textContent = bk.stop ? `Stopped after ${joins} joins.` : `Built: ${joins} joins from ${order.length} steps.`;
+  }
+  if (report.length) console.info('Build the whole thing:\n' + report.join('\n'));
+  toast(bk.stop ? `Stopped. ${joins} parts joined so far (Ctrl+Z undoes the lot).` : `Built it: ${joins} parts joined. Ctrl+Z undoes the lot; Adjust any with the snap tools.`, joins ? 'ok' : 'bad');
+}
+/** Of Lucky's guesses, the one that turns the part most nearly the way the booklet draws it next to the assembly. */
+function bookletPick(fits, p, fixed, its, bank) {
+  const mine = its.find(it => it.part === p.uuid), mate = its.find(it => it.part !== p.uuid && fixed.some(m => m.uuid === it.part));
+  if (!mine || !mate) return 0;
+  const Ra = drawnRotation(bank, mine), Rb = drawnRotation(bank, mate); if (!Ra || !Rb) return 0;
+  // in the drawing: A's frame relative to B's frame. On the bench that should be B's world turn × that.
+  const rel = Rb.clone().invert().multiply(Ra), B = partById(mate.part), qB = B.getWorldQuaternion(new THREE.Quaternion());
+  const want = qB.clone().multiply(new THREE.Quaternion().setFromRotationMatrix(rel)), qA = p.getWorldQuaternion(new THREE.Quaternion());
+  let best = 0, bestAng = Infinity;
+  fits.forEach((f, k) => {
+    const T = luckyResult(f, k).T, q = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().extractRotation(T)).multiply(qA), ang = q.angleTo(want) * 180 / Math.PI;
+    const ok = k === 0 || fits[k].contact >= 0.6 * fits[0].contact;          // don't trade a good fit for a poor one
+    if (ok && ang < bestAng) { bestAng = ang; best = k; }
+  });
+  return bestAng < 50 ? best : 0;
+}
+function bindBuildWhole() {
+  $('menu-buildall').addEventListener('click', () => { openDialog('dlg-build'); requestAnimationFrame(drawBooklet); });
+  $('bw-open').addEventListener('click', () => $('bw-file').click());
+  $('bw-file').addEventListener('change', e => { const f = [...e.target.files]; e.target.value = ''; openBooklet(f); });
+  $('bw-reread').addEventListener('click', async () => { if (!bk.pages.length) return; loading.show('Matching the drawings'); try { bk.items.forEach(it => { if (!it.chosen) it.matches = null; }); bk.bank = null; await readBooklet((f, t) => loading.set(f, t)); } finally { loading.hide(); } drawBooklet(); });
+  $('bw-prev').addEventListener('click', () => { if (bk.page > 0) { bk.page--; bk.sel = -1; drawBooklet(); } });
+  $('bw-next').addEventListener('click', () => { if (bk.page < bk.pages.length - 1) { bk.page++; bk.sel = -1; drawBooklet(); } });
+  $('bw-build').addEventListener('click', buildWholeThing);
+  $('bw-stop').addEventListener('click', () => { bk.stop = true; luckyStop?.(); });
+  bookletMouse();
+  new ResizeObserver(() => { if (!$('dlg-build').hidden) drawBooklet(); }).observe($('bw-canvas').parentElement);
 }
 
 // ---------------------------------------------------------------------------
@@ -2447,7 +2727,7 @@ function selectMany(list, add = false) {
 function selectionRoots() { return selection.filter(m => m.parent && !selection.some(o => o !== m && isDescendant(m, o))); }
 let gizmoBase = null;
 /** Some tool is waiting for clicks on parts (cracking, bursting, ooze, placing a growth, picking faces). */
-function placingSpot() { try { return !!(dirPick || oz || modHit || dm || bz || gp); } catch (e) { return false; } }
+function placingSpot() { try { return !!(dirPick || oz || modHit || dm || bz || gp || dl); } catch (e) { return false; } }
 function syncGizmo() {
   tc.detach(); tc.showX = tc.showY = tc.showZ = true;
   slideJ = null; $('pose-roller').hidden = true; connDrag = null; axesDrag = null; axesFx.visible = false;
@@ -5365,16 +5645,18 @@ async function editPlacement(t, mod, { shuffle = false } = {}) {
 
 // ---- ooze & growths: organic strands strung between spots clicked on the parts
 /*
- * Click spots on any parts, one after another, and an ooze is strung between them: drooping, lumpy, with pustules,
- * drips and a splat where it sticks. It's a part of its own, fixed to the part it starts on; the spots are kept (on
- * the parts they're on), so Change ooze… opens it again to add spots or change how it looks, and it follows those
- * parts if they've moved.
+ * Click spots on any parts and an ooze is strung between them: drooping, lumpy, with pustules, drips and a splat
+ * where it sticks. Each new spot is joined to the current one (the last placed, or the one you clicked), straight
+ * across (Curve bends it out of the surfaces first). Click a spot to make it current and carry on from there (a
+ * branch); Shift-click another spot to join the two (or part them); drag a spot to move it; Delete takes the current
+ * one off. It's a part of its own, fixed to the part it starts on; the spots and joins are kept (on the parts they're
+ * on), so Change ooze… opens it again, and it follows those parts if they've moved.
  */
-let oz = null;   // { m (the ooze part, once there is one), anchors: [{ part, pL, nL }], seed, before, running, again, marks }
-const OZ_IDS = ['oz-thick', 'oz-lumpy', 'oz-sag', 'oz-strands', 'oz-twist', 'oz-pust', 'oz-pustsize', 'oz-pustsurf', 'oz-drips', 'oz-driplen', 'oz-splat', 'oz-detail', 'oz-web', 'oz-webth', 'oz-webholes', 'oz-web-joint', 'oz-web-strand', 'oz-web-surf', 'oz-stretch', 'oz-threads', 'oz-threadth', 'oz-cell'];
+let oz = null;   // { m (the ooze part, once there is one), anchors: [{ part, pL, nL }], links: [[i, j]], cur (the current spot), seed, before, running, again }
+const OZ_IDS = ['oz-curve', 'oz-thick', 'oz-lumpy', 'oz-sag', 'oz-strands', 'oz-twist', 'oz-pust', 'oz-pustsize', 'oz-pustsurf', 'oz-drips', 'oz-driplen', 'oz-splat', 'oz-detail', 'oz-web', 'oz-webth', 'oz-webholes', 'oz-web-joint', 'oz-web-strand', 'oz-web-surf', 'oz-stretch', 'oz-threads', 'oz-threadth', 'oz-cell'];
 function oozeParams() {
   const n = (id, d) => { const x = +$(id).value; return isFinite(x) ? x : d; };
-  return { thick: Math.max(0.2, n('oz-thick', 1.2)), lumpy: Math.min(1, Math.max(0, n('oz-lumpy', 45) / 100)), sag: Math.min(1, Math.max(0, n('oz-sag', 35) / 100)),
+  return { curve: Math.min(1, Math.max(0, n('oz-curve', 0) / 100)), thick: Math.max(0.2, n('oz-thick', 1.2)), lumpy: Math.min(1, Math.max(0, n('oz-lumpy', 45) / 100)), sag: Math.min(1, Math.max(0, n('oz-sag', 35) / 100)),
     strands: Math.round(Math.min(4, Math.max(1, n('oz-strands', 1)))), twist: Math.max(0, n('oz-twist', 1)), pustules: Math.max(0, n('oz-pust', 3)),
     drips: Math.round(Math.max(0, n('oz-drips', 2))), dripLen: Math.max(0.2, n('oz-driplen', 3)), splat: Math.max(0, n('oz-splat', 2.5)), detail: Math.max(0.05, n('oz-detail', 0.2)),
     pustSize: Math.max(0.1, n('oz-pustsize', 100) / 100), pustSurf: Math.round(Math.max(0, n('oz-pustsurf', 0))),
@@ -5384,7 +5666,7 @@ function oozeParams() {
     webStyle: document.querySelector('#oz-webstyle [aria-pressed="true"]')?.dataset.v || 'torn', cell: Math.max(0.3, n('oz-cell', 2.2)) };
 }
 function setOozeParams(q) {
-  const v = { 'oz-thick': q.thick, 'oz-lumpy': q.lumpy * 100, 'oz-sag': q.sag * 100, 'oz-strands': q.strands, 'oz-twist': q.twist, 'oz-pust': q.pustules, 'oz-drips': q.drips, 'oz-driplen': q.dripLen, 'oz-splat': q.splat, 'oz-detail': q.detail,
+  const v = { 'oz-curve': (q.curve ?? 1) * 100, 'oz-thick': q.thick, 'oz-lumpy': q.lumpy * 100, 'oz-sag': q.sag * 100, 'oz-strands': q.strands, 'oz-twist': q.twist, 'oz-pust': q.pustules, 'oz-drips': q.drips, 'oz-driplen': q.dripLen, 'oz-splat': q.splat, 'oz-detail': q.detail,
     'oz-pustsize': (q.pustSize ?? 1) * 100, 'oz-pustsurf': q.pustSurf ?? 0, 'oz-web': (q.web ?? 0.5) * 100, 'oz-webth': q.webTh ?? 0.4, 'oz-webholes': (q.webHoles ?? 0.3) * 100,
     'oz-stretch': (q.stretch ?? 0) * 100, 'oz-threads': q.threads ?? 0, 'oz-threadth': q.threadTh ?? 0.25, 'oz-cell': q.cell ?? 2.2 };
   document.querySelectorAll('#oz-webstyle button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.v === (q.webStyle || 'torn'))));
@@ -5393,27 +5675,35 @@ function setOozeParams(q) {
 }
 const ozMarks = new THREE.Group(); scene.add(ozMarks);
 const ozMarkMat = new THREE.MeshBasicMaterial({ color: '#9be36b', depthTest: false, transparent: true, opacity: 0.9 });
+const ozCurMat = new THREE.MeshBasicMaterial({ color: '#f1d08f', depthTest: false, transparent: true, opacity: 0.95 });
+const ozLineMat = new THREE.LineBasicMaterial({ color: '#9be36b', depthTest: false, transparent: true, opacity: 0.75 });
+/** The spots (the current one gold) and the joins between them, as plain lines, so you see what's joined to what. */
 function oozeMarks() {
-  while (ozMarks.children.length) ozMarks.children.pop();
+  while (ozMarks.children.length) { const c = ozMarks.children.pop(); c.geometry?.dispose(); }
   if (!oz) return;
-  const r = Math.max(0.25, (+$('oz-thick').value || 1.2) * 0.35);
-  for (const a of oozeWorld()) { const s = new THREE.Mesh(new THREE.SphereGeometry(r, 12, 8), ozMarkMat); s.position.fromArray(a.p); s.renderOrder = 999; ozMarks.add(s); }
+  const r = Math.max(0.25, (+$('oz-thick').value || 1.2) * 0.35), w = oozeWorld();
+  w.forEach((a, i) => { if (!a) return; const s = new THREE.Mesh(new THREE.SphereGeometry(i === oz.cur ? r * 1.35 : r, 12, 8), i === oz.cur ? ozCurMat : ozMarkMat); s.position.fromArray(a.p); s.renderOrder = 999; s.userData.ozSpot = i; ozMarks.add(s); });
+  const pts = []; for (const [i, j] of oz.links) if (w[i] && w[j]) pts.push(V().fromArray(w[i].p), V().fromArray(w[j].p));
+  if (pts.length) { const l = new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(pts), ozLineMat); l.renderOrder = 998; l.raycast = () => {}; ozMarks.add(l); }
 }
-/** The spots as they are now, in world space (each rides on its part). */
+/** The spots as they are now, in world space (each rides on its part); null for a spot whose part has gone. */
 function oozeWorld() {
-  const out = [];
-  for (const a of oz.anchors) { const m = partById(a.part); if (!m) continue; m.updateMatrixWorld(true);
-    out.push({ p: V().fromArray(a.pL).applyMatrix4(m.matrixWorld).toArray(), n: V().fromArray(a.nL).transformDirection(m.matrixWorld).normalize().toArray() }); }
-  return out;
+  return oz.anchors.map(a => { const m = partById(a.part); if (!m) return null; m.updateMatrixWorld(true);
+    return { p: V().fromArray(a.pL).applyMatrix4(m.matrixWorld).toArray(), n: V().fromArray(a.nL).transformDirection(m.matrixWorld).normalize().toArray() }; });
 }
+/** Joins of an ooze saved before they could be chosen: each spot to the next. */
+const chainLinks = n => Array.from({ length: Math.max(0, n - 1) }, (_, i) => [i, i + 1]);
+function ozSync() { oozeMarks(); $('oz-done').disabled = !oz.links.length; $('oz-del').disabled = oz.cur == null; }
 function startOoze(m = null) {
   endCrack(false); endReliefPlace(false); endOoze(false);
   const kept = m?.userData.part.ooze;
   oz = { m: kept ? m : null, anchors: kept ? JSON.parse(JSON.stringify(kept.anchors)) : [], seed: kept?.seed ?? ((Math.random() * 2 ** 31) | 0), before: snapshot() };
-  if (kept) setOozeParams(kept.params);
+  oz.links = kept ? JSON.parse(JSON.stringify(kept.links || chainLinks(kept.anchors.length))) : []; oz.cur = oz.anchors.length ? oz.anchors.length - 1 : null;
+  if (kept) setOozeParams(kept.params); else $('oz-curve').value = 0;
   $('ooze').hidden = false; $('oz-title').textContent = kept ? `Change ${m.name}` : 'Ooze & growths';
-  $('oz-note').textContent = kept ? 'Click more spots to carry it on; change how it looks below; then Done.' : 'Click spots on the parts to string it between, one after another (two or more). Backspace takes the last one off.';
-  oozeStatus(''); oozeMarks(); $('oz-done').disabled = oz.anchors.length < 2; syncGizmo();
+  $('oz-note').textContent = kept ? 'Click on a part to carry it on from the gold spot; click a spot to carry on from that one instead, Shift-click another to join them, drag one to move it. Then Done.'
+    : 'Click spots on the parts to string it between: each joins the gold (current) spot. Click a spot to branch from it, Shift-click to join two, drag to move, Delete to take one off.';
+  oozeStatus(''); ozSync(); syncGizmo();
   if (kept) oozeRedo();
 }
 function endOoze(keep = true) {
@@ -5427,34 +5717,81 @@ function oozeClick(hit) {
   if (hit.object === oz.m) { toast('Click on a part to stick it to, not on the ooze itself.'); return; }
   const t = hit.object; t.updateMatrixWorld(true);
   const n = hitNormal(hit); if (n.dot(camera.position.clone().sub(hit.point)) < 0) n.negate();
-  const inv = t.matrixWorld.clone().invert();
+  const inv = t.matrixWorld.clone().invert(), i = oz.anchors.length;
   oz.anchors.push({ part: t.uuid, pL: hit.point.clone().applyMatrix4(inv).toArray(), nL: n.clone().transformDirection(inv).toArray() });
-  oozeMarks(); $('oz-done').disabled = oz.anchors.length < 2;
-  if (oz.anchors.length < 2) { oozeStatus('One spot. Click the next one to string it to.'); return; }
+  if (oz.cur != null) oz.links.push([oz.cur, i]);
+  oz.cur = i; ozSync();
+  if (!oz.links.length) { oozeStatus('One spot. Click the next one to string it to.'); return; }
   oozeRedo();
 }
-function oozeUndo() {
-  if (!oz?.anchors.length) return;
-  oz.anchors.pop(); oozeMarks(); $('oz-done').disabled = oz.anchors.length < 2;
-  if (oz.anchors.length >= 2) oozeRedo();
-  else if (oz.m) { oz.m.visible = false; oozeStatus('Click another spot to string it to.'); }
+/** A spot clicked: make it the one to carry on from; with Shift, join it to the current one (or part them if joined). */
+function oozeSpotClick(i, shift) {
+  if (shift && oz.cur != null && oz.cur !== i) {
+    const k = oz.links.findIndex(([a, b]) => (a === oz.cur && b === i) || (a === i && b === oz.cur));
+    if (k >= 0) { oz.links.splice(k, 1); toast('Parted those two spots.'); } else oz.links.push([oz.cur, i]);
+    oz.cur = i; ozSync(); oozeRedo(); return;
+  }
+  oz.cur = oz.cur === i ? null : i; ozSync();
+  oozeStatus(oz.cur == null ? 'No spot picked: the next click starts a new strand.' : 'The gold spot: click on a part to carry on from it, Shift-click another spot to join them.');
 }
+/** Take the current spot off (and its joins). */
+function oozeDeleteSpot() {
+  if (!oz || oz.cur == null) return;
+  const d = oz.cur; oz.anchors.splice(d, 1);
+  oz.links = oz.links.filter(([a, b]) => a !== d && b !== d).map(([a, b]) => [a > d ? a - 1 : a, b > d ? b - 1 : b]);
+  const last = oz.links.length ? oz.links[oz.links.length - 1][1] : null; oz.cur = last ?? (oz.anchors.length ? oz.anchors.length - 1 : null);
+  ozSync();
+  if (oz.links.length) oozeRedo(); else if (oz.m) { oz.m.visible = false; oozeStatus('Click spots to string it between.'); }
+}
+function oozeUndo() { oozeDeleteSpot(); }
+/** Drag a spot over the parts to move it (the ooze is made again when you let go). */
+let ozDrag = null;
+function ozSpotAt(e) {
+  const r = renderer.domElement.getBoundingClientRect(), rc = new THREE.Raycaster();
+  rc.setFromCamera(new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), camera);
+  const h = rc.intersectObjects(ozMarks.children.filter(c => c.isMesh), false)[0]; return h ? h.object.userData.ozSpot : null;
+}
+renderer.domElement.addEventListener('pointerdown', e => {
+  if (!oz || e.button !== 0) return; const i = ozSpotAt(e); if (i == null) return;
+  e.stopImmediatePropagation(); orbit.enabled = false; renderer.domElement.setPointerCapture(e.pointerId);
+  ozDrag = { i, x: e.clientX, y: e.clientY, moved: false, shift: e.shiftKey };
+}, { capture: true });
+renderer.domElement.addEventListener('pointermove', e => {
+  if (!ozDrag) return;
+  if (!ozDrag.moved && Math.hypot(e.clientX - ozDrag.x, e.clientY - ozDrag.y) < 5) return;
+  ozDrag.moved = true;
+  const h = raycast(e); if (!h || h.object === oz.m) return;
+  const t = h.object, n = hitNormal(h); if (n.dot(camera.position.clone().sub(h.point)) < 0) n.negate();
+  t.updateMatrixWorld(true); const inv = t.matrixWorld.clone().invert();
+  oz.anchors[ozDrag.i] = { part: t.uuid, pL: h.point.clone().applyMatrix4(inv).toArray(), nL: n.clone().transformDirection(inv).toArray() };
+  oozeMarks();
+}, { capture: true });
+renderer.domElement.addEventListener('pointerup', e => {
+  if (!ozDrag) return;
+  e.stopImmediatePropagation(); down = null; orbit.enabled = true;
+  const d = ozDrag; ozDrag = null;
+  if (d.moved) { oz.cur = d.i; ozSync(); oozeRedo(); } else oozeSpotClick(d.i, d.shift || e.shiftKey);
+}, { capture: true });
 function oozeRedo() {
-  if (!oz || oz.anchors.length < 2) return;
+  if (!oz || !oz.links.length) return;
   const me = oz; if (me.running) { me.again = true; return; }
   me.running = true; $('oz-done').disabled = true;
   applyOoze().catch(e => { console.warn(e); oozeStatus(`Couldn't make it: ${e.message || e}`); })
-    .finally(() => { me.running = false; if (oz !== me) return; $('oz-done').disabled = me.anchors.length < 2; if (me.again) { me.again = false; oozeRedo(); } });
+    .finally(() => { me.running = false; if (oz !== me) return; $('oz-done').disabled = !me.links.length; if (me.again) { me.again = false; oozeRedo(); } });
 }
 async function applyOoze() {
-  const me = oz, anchors = oozeWorld(); if (anchors.length < 2) return;
+  const me = oz, all = oozeWorld();
+  // only spots still there, and only joined ones (a loose spot has nothing to hang from); the joins renumbered to match
+  const used = [...new Set(me.links.flat())].filter(i => all[i]).sort((a, b) => a - b), map = new Map(used.map((i, k) => [i, k]));
+  const anchors = used.map(i => all[i]), links = me.links.filter(([a, b]) => map.has(a) && map.has(b)).map(([a, b]) => [map.get(a), map.get(b)]);
+  if (!links.length) return;
   oozeStatus(`Growing it between ${anchors.length} spots…`);
   const q = oozeParams();
   // pustules on the surfaces: spots found on each part round where it sticks (so none hang off an edge)
   if (q.pustSurf > 0) {
     const rc = new THREE.Raycaster(); rc.firstHitOnly = true;
-    me.anchors.forEach((an, i) => {
-      const part = partById(an.part), a = anchors[i]; if (!part || !a) return;
+    used.forEach((ai, i) => {
+      const an = me.anchors[ai], part = partById(an.part), a = anchors[i]; if (!part || !a) return;
       const rnd = mulberry(me.seed + 7919 * (i + 1)), n = V().fromArray(a.n), P = V().fromArray(a.p), want = Math.round(q.pustSurf * (0.6 + rnd() * 0.8)), surf = [];
       let x = n.clone().cross(V(0, 0, 1)); if (x.lengthSq() < 1e-6) x = n.clone().cross(V(1, 0, 0)); x.normalize(); const y = n.clone().cross(x);
       for (let k = 0; k < want * 6 && surf.length < want; k++) {
@@ -5466,7 +5803,7 @@ async function applyOoze() {
       a.surf = surf;
     });
   }
-  const r = await solidJob({ ooze: { ...q, anchors, down: [0, 0, -1], seed: me.seed } });
+  const r = await solidJob({ ooze: { ...q, anchors, links, down: [0, 0, -1], seed: me.seed } });
   if (oz !== me) return;
   let m = me.m;
   if (!m) { m = addPart(liveParts().some(x => /^Ooze( \d+)?$/.test(x.name)) ? nextName('Ooze') : 'Ooze', geomFromSoup(r.positions), { welded: true, color: '#7d9a3e' }); me.m = m; }
@@ -5485,21 +5822,22 @@ function syncOozeRows() {
 }
 // looks to start from
 const OOZE_LOOKS = {
-  ooze: { thick: 1.2, lumpy: 0.45, sag: 0.35, stretch: 0, strands: 1, twist: 1, pustules: 3, pustSize: 1, pustSurf: 0, drips: 2, dripLen: 3, splat: 2.5, detail: 0.2, threads: 0, threadTh: 0.25, webJoint: false, webStrand: false, webSurf: false, web: 0.5, webTh: 0.4, webHoles: 0.3, webStyle: 'torn', cell: 2.2 },
-  slime: { thick: 0.6, lumpy: 0.15, sag: 0.2, stretch: 0.8, strands: 1, twist: 0, pustules: 0, pustSize: 1, pustSurf: 0, drips: 1, dripLen: 2, splat: 1.4, detail: 0.12, threads: 3, threadTh: 0.22, webJoint: true, webStrand: false, webSurf: false, web: 0.9, webTh: 0.25, webHoles: 0.75, webStyle: 'net', cell: 2.2 },
-  growth: { thick: 2, lumpy: 0.9, sag: 0.15, stretch: 0, strands: 3, twist: 0.6, pustules: 8, pustSize: 1.4, pustSurf: 8, drips: 0, dripLen: 2, splat: 3.5, detail: 0.2, threads: 0, threadTh: 0.25, webJoint: false, webStrand: true, webSurf: true, web: 0.6, webTh: 0.4, webHoles: 0.2, webStyle: 'torn', cell: 2.2 },
+  ooze: { curve: 0, thick: 1.2, lumpy: 0.45, sag: 0.35, stretch: 0, strands: 1, twist: 1, pustules: 3, pustSize: 1, pustSurf: 0, drips: 2, dripLen: 3, splat: 2.5, detail: 0.2, threads: 0, threadTh: 0.25, webJoint: false, webStrand: false, webSurf: false, web: 0.5, webTh: 0.4, webHoles: 0.3, webStyle: 'torn', cell: 2.2 },
+  slime: { curve: 0, thick: 0.6, lumpy: 0.15, sag: 0.2, stretch: 0.8, strands: 1, twist: 0, pustules: 0, pustSize: 1, pustSurf: 0, drips: 1, dripLen: 2, splat: 1.4, detail: 0.12, threads: 3, threadTh: 0.22, webJoint: true, webStrand: false, webSurf: false, web: 0.9, webTh: 0.25, webHoles: 0.75, webStyle: 'net', cell: 2.2 },
+  growth: { curve: 0, thick: 2, lumpy: 0.9, sag: 0.15, stretch: 0, strands: 3, twist: 0.6, pustules: 8, pustSize: 1.4, pustSurf: 8, drips: 0, dripLen: 2, splat: 3.5, detail: 0.2, threads: 0, threadTh: 0.25, webJoint: false, webStrand: true, webSurf: true, web: 0.6, webTh: 0.4, webHoles: 0.2, webStyle: 'torn', cell: 2.2 },
 };
 function bindOoze() {
   OZ_IDS.forEach(id => $(id).addEventListener('change', () => { syncOozeRows(); oozeMarks(); oozeRedo(); })); syncOozeRows();
   document.querySelectorAll('#oz-webstyle button').forEach(b => b.addEventListener('click', () => { document.querySelectorAll('#oz-webstyle button').forEach(x => x.setAttribute('aria-pressed', String(x === b))); syncOozeRows(); oozeRedo(); }));
   $('oz-preset').addEventListener('change', () => { const L = OOZE_LOOKS[$('oz-preset').value]; $('oz-preset').value = ''; if (!L) return; setOozeParams(L); oozeMarks(); oozeRedo(); });
-  $('oz-undo').addEventListener('click', oozeUndo);
+  $('oz-del').addEventListener('click', oozeDeleteSpot);
+  $('oz-new').addEventListener('click', () => { if (!oz) return; oz.cur = null; ozSync(); oozeStatus('The next spot you click starts a new strand.'); });
   $('oz-join').addEventListener('click', oozeJoinGrowths);
   $('oz-shuffle').addEventListener('click', () => { if (!oz) return; oz.seed = (Math.random() * 2 ** 31) | 0; oozeRedo(); });
   $('oz-done').addEventListener('click', () => {
-    if (!oz?.m || oz.running || oz.anchors.length < 2) return;
-    const m = oz.m, first = partById(oz.anchors[0].part);
-    m.userData.part.ooze = { anchors: JSON.parse(JSON.stringify(oz.anchors)), params: oozeParams(), seed: oz.seed };
+    if (!oz?.m || oz.running || !oz.links.length) return;
+    const m = oz.m, first = partById(oz.anchors[oz.links[0][0]]?.part);
+    m.userData.part.ooze = { anchors: JSON.parse(JSON.stringify(oz.anchors)), links: JSON.parse(JSON.stringify(oz.links)), params: oozeParams(), seed: oz.seed };
     if (first && m.parent !== first) { detach(m); first.attach(m); }         // it rides on the part it starts from
     pushUndo(oz.before); endOoze(true); afterHierarchyChange(); select(m);
     toast(`${m.name} is on, fixed to ${first?.name || 'the bench'}. Change ooze… in its Properties opens it again.`, 'ok');
@@ -5849,6 +6187,99 @@ async function growBallGeometry(q) {
   const r = await solidJob({ growball: { r: q.r, lumps: q.lumps, ridges: q.ridges, pustules: q.pustules, pocks: q.pocks, horns: q.horns ?? 0, hornPct: q.hornPct ?? (q.hornLen ? q.hornLen / q.r : 0.6), curl: q.curl, detail: q.detail, seed: q.seed } });
   return geomFromSoup(r.positions);
 }
+// ---- bursting a panel open: a growth behind a door or panel, sized to it, swings it off its hinge and spills out
+/*
+ * Select the panel (a door, a hatch, an armour plate) and Burst a panel open: click the edge it hinges on. It swings
+ * out about that edge (the way away from the rest of the model; Flip for the other), and a growth the size of the
+ * panel sits behind it, spilling out through the gap. While you set it up the growth is an outline; Done grows it and
+ * the parts round it are pushed aside as with any growth (Warp the panel too lets it bend the panel as well).
+ */
+let dl = null;      // { panel, before, M0 (its world matrix as it was), F (its frame then), hinge: { p, axis, free, w }, grow, flip }
+const dlFx = new THREE.Group(); scene.add(dlFx);
+function startDislodge(m = selected) {
+  if (!m || !isPart(m) || m.userData.part.grower) { toast('Select the panel (a door, hatch or plate) first, then Burst a panel open.', 'bad'); return; }
+  endCrack(false); endBurst(false); endReliefPlace(false); endGrowPlace(); endOoze(false); endDislodge(false);
+  m.updateMatrixWorld(true);
+  // the panel's frame: its box in its own frame, the thinnest way being the way it faces
+  const g = m.geometry; g.computeBoundingBox(); const b = g.boundingBox, size = b.getSize(V()), M0 = m.matrixWorld.clone();
+  const ax = [V(1, 0, 0), V(0, 1, 0), V(0, 0, 1)], half = [size.x / 2, size.y / 2, size.z / 2], k = half.indexOf(Math.min(...half)), o = [0, 1, 2].filter(i => i !== k);
+  const W = i => { const d = ax[i].clone().transformDirection(M0), s = ax[i].clone().applyMatrix4(M0).sub(V().setFromMatrixPosition(M0)).length(); return { d, h: half[i] * s }; };
+  const c = b.getCenter(V()).applyMatrix4(M0), n = W(k), u = W(o[0]), v = W(o[1]);
+  // which way is out: away from the middle of everything else
+  const rest = liveParts().filter(x => x !== m && isVisibleChain(x) && !x.userData.part.grower && !subtreeParts(m).includes(x));
+  const mid = rest.length ? sceneBox(rest).getCenter(V()) : c.clone().sub(n.d);
+  if (c.clone().sub(mid).dot(n.d) < 0) n.d.negate();
+  dl = { panel: m, before: snapshot(), M0, F: { c, n: n.d, t: n.h, u: u.d, hu: u.h, v: v.d, hv: v.h }, hinge: null, grow: null, flip: false };
+  $('dislodge').hidden = false; $('dl-ctl').hidden = $('dl-done').hidden = true; dlStatus('');
+  $('dl-note').textContent = `Click the edge of ${m.name} it hinges on (the side it swings from).`;
+  syncGizmo();
+}
+function endDislodge(keep = true) {
+  if (!dl) return;
+  if (!keep) { restore(dl.before); afterHierarchyChange(); }
+  dl = null; $('dislodge').hidden = true; dlFx.clear(); syncGizmo();
+}
+function dlStatus(t) { $('dl-status').textContent = t; $('dl-status').hidden = !t; }
+function dislodgeClick(hit) {
+  if (!hit || hit.object !== dl.panel) { toast(`Click on ${dl.panel.name}, near the edge it hinges on.`); return; }
+  dl.panel.updateMatrixWorld(true);
+  const F = dl.F, P0 = hit.point.clone().applyMatrix4(dl.panel.matrixWorld.clone().invert()).applyMatrix4(dl.M0), d = P0.sub(F.c), du = d.dot(F.u) / F.hu, dv = d.dot(F.v) / F.hv;   // where that is on the panel as it was
+  // the nearest of its four edges: the hinge runs along it, and the panel swings from there
+  const alongV = Math.abs(du) >= Math.abs(dv), sg = Math.sign(alongV ? du : dv) || 1;
+  const across = alongV ? F.u : F.v, hAcross = alongV ? F.hu : F.hv;
+  dl.hinge = { axis: (alongV ? F.v : F.u).clone(), len: 2 * (alongV ? F.hv : F.hu), edge: F.c.clone().addScaledVector(across, sg * hAcross), free: across.clone().multiplyScalar(-sg), w: 2 * hAcross };
+  $('dl-ctl').hidden = $('dl-done').hidden = false;
+  $('dl-note').textContent = `${dl.panel.name} swings from that edge. Set how far it opens and how the growth spills out, then Done. Click another edge to hinge it there instead.`;
+  dislodgeApply();
+}
+function dislodgeApply() {
+  if (!dl?.hinge) return;
+  const m = dl.panel, F = dl.F, H = dl.hinge, out = dl.flip ? F.n.clone().negate() : F.n.clone();
+  const deg = Math.min(180, Math.max(0, +$('dl-angle').value || 0)), size = Math.max(10, +$('dl-size').value || 100) / 100, spill = Math.min(100, Math.max(0, +$('dl-spill').value || 0)) / 100;
+  // swing it about the hinge (on its outer face, so it clears the frame), the free edge going out
+  const pivot = H.edge.clone().addScaledVector(out, F.t);
+  let th = deg * Math.PI / 180; const probe = pivot.clone().addScaledVector(H.free, H.w), R = new THREE.Matrix4().makeRotationAxis(H.axis, th);
+  if (probe.clone().sub(pivot).applyMatrix4(R).add(pivot).sub(probe).dot(out) < 0) th = -th;
+  const T = new THREE.Matrix4().makeTranslation(pivot.x, pivot.y, pivot.z).multiply(new THREE.Matrix4().makeRotationAxis(H.axis, th)).multiply(new THREE.Matrix4().makeTranslation(-pivot.x, -pivot.y, -pivot.z));
+  setWorld(m, T.multiply(dl.M0.clone()));
+  // the growth: the panel's size, behind where it was, spilling out through the gap
+  const r = 0.5 * Math.sqrt(2 * F.hu * 2 * F.hv) * size, at = F.c.clone().addScaledVector(out, r * (2 * spill - 1));
+  if (!dl.grow) {
+    const q = { ...GROW_DEFAULT, r, seed: (Math.random() * 2 ** 31) | 0, draft: true };
+    const g = addPart(liveParts().some(x => /^Growth( \d+)?$/.test(x.name)) ? nextName('Growth') : 'Growth', draftGeom(r), { color: '#9b4a5a' });
+    g.userData.part.grower = q; dl.grow = g;
+    const host = parentPart(m); if (host) { g.updateMatrixWorld(true); host.attach(g); }
+  }
+  const g = dl.grow, q = g.userData.part.grower;
+  if (Math.abs(q.r - r) > 1e-6) { q.r = r; const geo = weldGeometry(draftGeom(r)); geo.computeBoundingBox(); geo.computeBoundsTree(); g.geometry = geo; g.userData.part.geomKey = THREE.MathUtils.generateUUID(); g.userData.part.tris = geo.index.count / 3; }
+  g.parent.updateMatrixWorld(true); g.position.copy(g.parent.worldToLocal(at.clone()));
+  q.strength = $('dl-push').checked ? GROW_DEFAULT.strength : 0;
+  // the panel itself: bent by the growth only if asked
+  const pt = m.userData.part, ids = new Set(pt.noGrow || []); if ($('dl-warp').checked) ids.delete(g.uuid); else ids.add(g.uuid); if (ids.size) pt.noGrow = [...ids]; else delete pt.noGrow;
+  styleDraft(g, true);
+  // the hinge, drawn
+  dlFx.clear();
+  const a = pivot.clone().addScaledVector(H.axis, -H.len / 2), b2 = pivot.clone().addScaledVector(H.axis, H.len / 2);
+  const ln = new THREE.Line(new THREE.BufferGeometry().setFromPoints([a, b2]), new THREE.LineBasicMaterial({ color: '#f1d08f', depthTest: false })); ln.renderOrder = 999; dlFx.add(ln);
+  afterHierarchyChange();
+  dlStatus(`Open ${deg}° · growth ${(2 * r).toFixed(1)} mm across`);
+}
+async function dislodgeDone() {
+  if (!dl?.grow) return;
+  const g = dl.grow, m = dl.panel, q = g.userData.part.grower, before = dl.before;
+  dl.before = null; dl = null; $('dislodge').hidden = true; dlFx.clear(); syncGizmo();
+  pushUndo(before); toast('Growing it and pushing the parts aside…');
+  const geo = await growBallGeometry(q), pt = g.userData.part; g.geometry = geo; pt.geomKey = THREE.MathUtils.generateUUID(); pt.topo = null; pt.tris = geo.index.count / 3; pt.paint = null; refreshPaint(g);
+  q.draft = false; styleDraft(g, false); afterHierarchyChange(); select(g);
+  toast(`${m.name} burst open. The growth's Properties choose which parts it bends.`, 'ok');
+}
+function bindDislodge() {
+  ['dl-angle', 'dl-size', 'dl-spill', 'dl-warp', 'dl-push'].forEach(id => $(id).addEventListener('change', dislodgeApply));
+  $('dl-flip').addEventListener('click', () => { if (!dl) return; dl.flip = !dl.flip; dislodgeApply(); });
+  $('dl-done').addEventListener('click', dislodgeDone);
+  $('dl-cancel').addEventListener('click', () => { endDislodge(false); toast('Left it as it was.'); });
+}
+
 /** Turn a part into a growth (its own mesh stays: its room is the ellipsoid that fits it). Starts as an outline too. */
 function makeGrower(m) {
   pushUndo(); m.userData.part.grower = { ...GROW_DEFAULT, kind: 'shape', seed: (Math.random() * 2 ** 31) | 0, draft: true }; styleDraft(m, true);
@@ -6064,9 +6495,9 @@ function chainAnchors(order, prevC = null) {
 function connectWithOoze(ms) {
   const spots = growthSpots(ms);
   if (spots.length < 2) { toast('Pick two or more growths or parts with bursts on them (Ctrl-click), then Connect with ooze.', 'bad'); return; }
-  startOoze(); oz.anchors = chainAnchors(chainSpots(spots));
+  startOoze(); oz.anchors = chainAnchors(chainSpots(spots)); oz.links = chainLinks(oz.anchors.length); oz.cur = oz.anchors.length - 1;
   if (+$('oz-sag').value > 10) $('oz-sag').value = 10;               // strands between growths across a plate hang less, or they'd sag into it
-  oozeMarks(); $('oz-done').disabled = false; oozeRedo();
+  ozSync(); oozeRedo();
   $('oz-note').textContent = `Ooze strung between ${spots.length} growths and bursts. Click more spots to carry it on; change how it looks below; then Done.`;
 }
 /** In the ooze card: string it on through every growth and burst there is, after the spots already clicked. */
@@ -6075,8 +6506,10 @@ function oozeJoinGrowths() {
   const have = new Set(oz.anchors.map(a => a.part)), spots = growthSpots(liveParts()).filter(s => !(s.m.userData.part.grower && have.has(s.m.uuid)));
   if (!spots.length) { toast('There are no growths or bursts to join up (or they all are already).'); return; }
   const w = oozeWorld(), last = w.length ? V().fromArray(w[w.length - 1].p) : null;
+  const at = oz.anchors.length, from = oz.cur;
   oz.anchors.push(...chainAnchors(chainSpots(spots, last), last));
-  oozeMarks(); $('oz-done').disabled = oz.anchors.length < 2; if (oz.anchors.length >= 2) oozeRedo();
+  for (let i = at; i < oz.anchors.length; i++) { if (i > at) oz.links.push([i - 1, i]); else if (from != null) oz.links.push([from, i]); }
+  oz.cur = oz.anchors.length - 1; ozSync(); if (oz.links.length) oozeRedo();
 }
 
 // ---- scattering parts over a face
@@ -7773,6 +8206,7 @@ renderer.domElement.addEventListener('pointerup', e => {
   if (dm) { crackClick(raycast(e), e); return; }                      // cracking: where it got hit
   if (bz) { burstClick(raycast(e), e); return; }                      // bursting: where it comes out
   if (gp) { growClick(raycast(e)); return; }                          // placing a growth
+  if (dl) { dislodgeClick(raycast(e)); return; }                      // bursting a panel open: its hinge
   if (rp) { reliefPlaceClick(raycast(e), e.shiftKey); return; }                   // placing a relief, or sliding it along the face
   if (!SNAP_STEPS[tool] && tool !== 'ORIENT' && tool !== 'pose' && !(e.ctrlKey || e.metaKey || e.shiftKey)) {
     const bh = benchHit(e);
@@ -8128,10 +8562,11 @@ window.addEventListener('keydown', e => {
   if (k === 'k' && !e.shiftKey) { setFitPinned(!sec.on); toast(sec.on ? 'Section view: move and turn the plane to cut where you want. K turns it off.' : 'Section view off.'); return; }
   if (k === 'escape' && dirPick) { cancelDirPick(); return; }
   if (oz && k === 'escape') { endOoze(false); toast('No ooze.'); return; }
-  if (oz && k === 'backspace') { e.preventDefault(); oozeUndo(); return; }
+  if (oz && (k === 'backspace' || k === 'delete' || k === 'x')) { e.preventDefault(); oozeDeleteSpot(); return; }
   if (k === 'escape' && dm) { endCrack(false); toast('Left it as it was.'); return; }
   if (k === 'escape' && bz) { endBurst(false); toast('Left it as it was.'); return; }
   if (k === 'escape' && gp) { endGrowPlace(); toast('No growth.'); return; }
+  if (k === 'escape' && dl) { endDislodge(false); toast('Left it as it was.'); return; }
   if ((e.key === '[' || e.key === ']') && selected?.userData.part.grower?.kind === 'ball' && !e.ctrlKey && !e.metaKey) { e.preventDefault(); resizeGrowth(selected, e.key === ']' ? 1.1 : 1 / 1.1); return; }
   if (k === 'escape' && rp) { endReliefPlace(false); toast('Left the relief where it was.'); return; }
   if (k === 'escape' && !$('marr').hidden) { if (marr.picking) { marr.picking = false; $('ma-pick').setAttribute('aria-pressed', 'false'); } else closeMarr(); return; }
@@ -8546,6 +8981,7 @@ function bindChrome() {
   on('menu-crack', () => startCrack());
   on('menu-burst', () => startBurst());
   on('menu-grow', () => startGrowth());
+  on('menu-dislodge', () => startDislodge());
   on('menu-split', () => startSplit());
   on('menu-clean', () => startClean());
   on('menu-ooze', () => startOoze());
@@ -8638,7 +9074,7 @@ function resize() {
 }
 new ResizeObserver(resize).observe(view);
 bindAdjust();
-bindFit(); bindDirPick(); bindCrack(); bindBurst(); bindRelief(); bindOoze(); bindFloating();
+bindFit(); bindDirPick(); bindCrack(); bindBurst(); bindRelief(); bindOoze(); bindDislodge(); bindBuildWhole(); bindFloating();
 document.querySelectorAll('#move-frame button').forEach(b => { b.setAttribute('aria-pressed', String(b.dataset.v === moveFrame)); b.addEventListener('click', () => setMoveFrame(b.dataset.v)); });
 document.querySelectorAll('#affect button').forEach(b => { b.setAttribute('aria-pressed', String((b.dataset.v === 'axes') === axesEdit)); b.addEventListener('click', () => setAxesEdit(b.dataset.v === 'axes')); });
 document.querySelectorAll('#pose-mode button').forEach(b => { b.setAttribute('aria-pressed', String(b.dataset.v === poseMode)); b.addEventListener('click', () => setPoseMode(b.dataset.v)); });
@@ -8670,5 +9106,6 @@ $('set-smooth-n').value = $('set-smooth').value; SLIDERS.forEach(syncSlider);   
   if (pick && await openSaved(pick.id)) toast(`Welcome back. Reopened ${pick.name} from this browser.`, 'ok');
 })();
 renderer.setAnimationLoop(() => { stepGlide(); orbit.update(); fitClipPlanes(); if (sec.on || sec.helpers.size) updateSection(); updateSkeleton(); updateMatView(); renderer.render(scene, camera); navCube.render(); });
+window.__kbReady = true; document.getElementById('kb-boot')?.remove();          // started: no failure notice
 // automated tests only (a query string never reaches the page inside claude.ai)
-if (new URLSearchParams(location.search).has('kbtest')) { window.__kb = { THREE, get camera() { return camera; }, setOrtho, get refs() { return refs; }, rebuildRefs, silhouette, refMask, poseFigures, overlap, orbit, scene, liveParts, renderer, tc, proxy, get links() { return links; }, jointOf, solveLinks, get sprues() { return sprues; }, get kit() { return kit; }, get magnets() { return magnets; }, cutMagnetHoles, get connSel() { return connSel; }, faceAxes, get dirPick() { return dirPick; }, eigenSym3, topoOf, get rp() { return rp; }, get oz() { return oz; }, glueOns, ensureStack, evalStack, newModId, partById, afterHierarchyChange, undo, get MAT() { return MAT; } }; }
+if (new URLSearchParams(location.search).has('kbtest')) { window.__kb = { THREE, get camera() { return camera; }, setOrtho, get refs() { return refs; }, rebuildRefs, silhouette, refMask, poseFigures, overlap, orbit, scene, liveParts, renderer, tc, proxy, get links() { return links; }, jointOf, solveLinks, get sprues() { return sprues; }, get kit() { return kit; }, get magnets() { return magnets; }, cutMagnetHoles, get connSel() { return connSel; }, faceAxes, get dirPick() { return dirPick; }, eigenSym3, topoOf, get rp() { return rp; }, get oz() { return oz; }, glueOns, ensureStack, evalStack, newModId, partById, afterHierarchyChange, undo, get MAT() { return MAT; }, bk, drawnRotation, silhouetteBank, Booklet }; }

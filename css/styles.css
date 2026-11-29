@@ -693,3 +693,18 @@ kbd { font-family: var(--font-mono); font-size: 10px; color: var(--muted); borde
 .gt-row { display: flex; align-items: center; gap: 6px; font-size: 12px; padding: 2px 0; cursor: pointer; }
 .linkbtn { background: none; border: 0; color: var(--accent); font: inherit; font-size: 11.5px; padding: 0 2px; cursor: pointer; }
 .linkbtn:hover { text-decoration: underline; }
+
+/* Build the whole thing */
+#dlg-build { width: min(1100px, calc(100vw - 32px)); }
+#dlg-build .content.bw { display: grid; gap: 8px; }
+.bw-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.bw-nav { display: inline-flex; align-items: center; gap: 4px; margin: 0 6px; font-family: var(--font-mono); font-size: 12px; }
+.bw-main { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 10px; height: min(70vh, 760px); }
+.bw-page { overflow: auto; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; }
+.bw-page canvas { display: block; cursor: crosshair; }
+.bw-side { overflow: auto; display: grid; align-content: start; gap: 4px; }
+.bw-row { display: grid; grid-template-columns: 10px 48px minmax(0, 1fr) 24px; align-items: center; gap: 6px; padding: 4px 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel-2); }
+.bw-row.sel { border-color: var(--accent); }
+.bw-dot { width: 10px; height: 10px; border-radius: 50%; }
+.bw-row select { min-width: 0; }
+.bw-row.unsure { border-style: dashed; }

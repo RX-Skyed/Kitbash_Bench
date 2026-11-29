@@ -22,10 +22,13 @@ function elements(p) {
   const A = p.anchors, psz = Math.max(0.1, p.pustSize ?? 1);
   // splats where it sticks on: a flattened blob on the surface, sunk a little into it
   for (const a of A) { const n = norm(a.n); splats.push({ c: add(a.p, mul(n, -R * 0.3)), n, rt: Math.max(R * 1.1, p.splat), rn: Math.max(R * 0.75, (p.detail || 0.15) * 2.5) }); }
-  for (let i = 0; i + 1 < A.length; i++) {
-    const a = A[i], b = A[i + 1], n0 = norm(a.n), n1 = norm(b.n), L = len(sub(b.p, a.p)); if (L < 1e-6) continue;
-    // out of each surface along its normal, then across, sagging under its weight in the middle
-    const c0 = add(a.p, mul(n0, L * 0.3)), c1 = add(b.p, mul(n1, L * 0.3)), sagD = p.sag * L * 0.45;
+  // which spots are joined: the links given (any spot to any spot), else each to the next
+  const links = (p.links && p.links.length ? p.links : A.slice(1).map((_, i) => [i, i + 1])).filter(([i, j]) => A[i] && A[j] && i !== j);
+  const curve = Math.max(0, p.curve ?? 1);                            // 0: straight from spot to spot (only sagging); 1: out of each surface first
+  for (const [ia, ib] of links) {
+    const a = A[ia], b = A[ib], n0 = norm(a.n), n1 = norm(b.n), L = len(sub(b.p, a.p)); if (L < 1e-6) continue;
+    // out of each surface along its normal (as far as Curve says), then across, sagging under its weight in the middle
+    const c0 = add(add(a.p, mul(sub(b.p, a.p), 1 / 3)), mul(n0, L * 0.3 * curve)), c1 = add(add(b.p, mul(sub(a.p, b.p), 1 / 3)), mul(n1, L * 0.3 * curve)), sagD = p.sag * L * 0.45;
     const N = Math.max(8, Math.ceil(L / (R * 0.45))), wob = noise1(r), wob2 = noise1(r), swell = noise1(r), pts = [];
     const tang = norm(sub(b.p, a.p)); let u = cross(tang, down); if (len(u) < 1e-6) u = cross(tang, [1, 0, 0]); u = norm(u); const v = norm(cross(tang, u));
     for (let k = 0; k <= N; k++) {
@@ -54,7 +57,7 @@ function elements(p) {
       for (let k = 0; k + 1 < sp.length; k++) caps.push({ a: sp[k].q, b: sp[k + 1].q, ra: sp[k].rad, rb: sp[k + 1].rad });
       strandPts.push(sp);
     }
-    spans.push({ pts, strands: strandPts, a, b, n0, n1 });
+    spans.push({ pts, strands: strandPts, a, b, n0, n1, ia, ib });
     // lumps and pustules on it
     const nl = Math.round(L / (R * 4) * p.lumpy * 1.5);
     const onStrand = k => { const sp = strandPts[Math.floor(r() * strandPts.length)]; return sp[Math.max(1, Math.min(sp.length - 2, k))]; };   // lumps, pustules and drips sit on a strand, not between them
@@ -94,9 +97,12 @@ function elements(p) {
   const patch = (nu, nv, P) => { const tris = []; for (let i = 0; i < nu; i++) for (let j = 0; j < nv; j++) {
     const a = P(i / nu, j / nv), b = P((i + 1) / nu, j / nv), c = P((i + 1) / nu, (j + 1) / nv), d = P(i / nu, (j + 1) / nv); tris.push([a, b, c], [a, c, d]); } return tris; };
   const lerp = (a, b, t) => add(a, mul(sub(b, a), t)), at = (pts, f) => { const x = Math.max(0, Math.min(1, f)) * (pts.length - 1), i = Math.min(pts.length - 2, Math.floor(x)); return lerp(pts[i].q, pts[i + 1].q, x - i); };
-  if (web > 0 && p.webJoint) for (let i = 1; i < spans.length; i++) {             // in the crook where it turns at a spot
-    const P = spans[i - 1].pts, Q = spans[i].pts, F = 0.85 * web;
-    webs.push(patch(8, 6, (u, f) => { const fm = F * (1 - 0.4 * Math.sin(Math.PI * u)) * f; return lerp(at(P, 1 - fm), at(Q, fm), u); }));
+  if (web > 0 && p.webJoint) for (let k = 0; k < A.length; k++) {               // in the crook where two spans meet at a spot
+    const meet = spans.filter(sp => sp.ia === k || sp.ib === k);
+    for (let i = 1; i < meet.length; i++) {
+      const P0 = meet[i - 1], Q0 = meet[i], P = P0.ib === k ? P0.pts : [...P0.pts].reverse(), Q = Q0.ia === k ? Q0.pts : [...Q0.pts].reverse(), F = 0.85 * web;   // P ends at the spot, Q starts there
+      webs.push(patch(8, 6, (u, f) => { const fm = F * (1 - 0.4 * Math.sin(Math.PI * u)) * f; return lerp(at(P, 1 - fm), at(Q, fm), u); }));
+    }
   }
   if (web > 0 && p.webStrand) for (const sp of spans) {                            // between twisted strands, in patches
     const S = sp.strands.length; if (S < 2) continue;
