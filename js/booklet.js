@@ -539,7 +539,7 @@ export function drawingShape(pg, d) {
   // a margin round it, so the rings don't run off the edge
   const m = Math.round(Math.max(w, h) * 0.6), W = w + 2 * m, H = h + 2 * m, mk = new Uint8Array(W * H), gr = new Float32Array(W * H).fill(255);
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { mk[(y + m) * W + x + m] = d.mask[y * w + x]; gr[(y + m) * W + x + m] = grey[y * w + x]; }
-  return shapeOf(mk, gr, W, H);
+  const sh = shapeOf(mk, gr, W, H); if (sh) sh.margin = m; return sh;
 }
 
 /* ------------------------------------------------------------------------------------------ shading -- */
@@ -661,4 +661,143 @@ export function stepOfMarkers(markers, d) {
   const cx = (d.x0 + d.x1) / 2, cy = (d.y0 + d.y1) / 2;
   let best = null; for (const m of markers) if (m.y0 <= cy + 5 && m.x0 <= cx) { if (!best || m.y0 > best.y0 + 10 || (Math.abs(m.y0 - best.y0) <= 10 && m.x0 > best.x0)) best = m; }
   return best;
+}
+
+/* ------------------------------------------------------------------------------------------- colours -- */
+// What the booklet's colours say (Kit Assembler's reading, with thresholds loosened for faded scans):
+//  yellow = glue: the surfaces that touch and bond; blue (or a variant's tint) = the part just added, in a picture
+//  of the model so far, so a drawing that's partly blue is the model, not a loose part.
+export function hsvOf(r, g, b) {
+  r /= 255; g /= 255; b /= 255; const v = Math.max(r, g, b), lo = Math.min(r, g, b), span = v - lo, s = v > 0 ? span / v : 0;
+  let hue = 0; if (span > 1e-6) hue = v === r ? ((g - b) / span) % 6 : v === g ? (b - r) / span + 2 : (r - g) / span + 4;
+  return [(hue * 60 + 360) % 360, s, v];
+}
+/** Per-pixel glue yellow and model blue for a page: { yellow, blue }. The blue is measured against the paper's own cast. */
+export const COLOURS = { yHue: [30, 70], ySat: 0.35, yVal: 0.45, blue: 8, bVal: 0.3 };
+export function colourMaps(pg, cfg = COLOURS) {
+  const { w, h, data: d } = pg, n = w * h, yellow = new Uint8Array(n), blue = new Uint8Array(n), casts = [];
+  const [h0, h1] = cfg.yHue, ys = cfg.ySat, yv = cfg.yVal, bl = cfg.blue;   // (bVal: the blue's least brightness)
+  for (let i = 0; i < n; i += 13) { const r = d[4 * i], g = d[4 * i + 1], b = d[4 * i + 2]; if (r + g + b > 600) casts.push(b - r); }
+  casts.sort((a, b) => a - b); const cast = casts.length ? casts[casts.length >> 1] : 0;
+  for (let i = 0; i < n; i++) {
+    const r = d[4 * i], g = d[4 * i + 1], b = d[4 * i + 2], [hu, s, v] = hsvOf(r, g, b);
+    const isY = hu > h0 && hu < h1 && s > ys && v > yv;
+    if (isY) yellow[i] = 1;
+    // blue: bluer than the paper, not too dark (dark grey header bars have a blue cast too) and not white
+    else if ((b - r) - cast >= bl && b >= g && v >= (cfg.bVal ?? 0.3) && r + g + b < 640 && (b - r) >= 0.07 * b) blue[i] = 1;
+  }
+  return { yellow: close(yellow, w, h, 1), blue, cast };
+}
+/** A drawing's colours: share of blue, share of yellow, and the yellow spots (page pixels, at most `most`). */
+export function drawingColours(pg, d, maps, most = 500) {
+  const { w } = pg, dw = d.x1 - d.x0, dh = d.y1 - d.y0, near = dilate(d.mask, dw, dh, 2);   // glue is often painted on the outline itself
+  let nb = 0, ny = 0, area = 0; const spots = [], blues = [];
+  for (let y = 0; y < dh; y++) for (let x = 0; x < dw; x++) {
+    const k = y * dw + x, i = (d.y0 + y) * w + d.x0 + x;
+    if (d.mask[k]) { area++; if (maps.blue[i]) { nb++; blues.push([d.x0 + x + 0.5, d.y0 + y + 0.5]); } }
+    if (near[k] && maps.yellow[i]) { ny++; spots.push([d.x0 + x + 0.5, d.y0 + y + 0.5]); }
+  }
+  // an even sample of the spots
+  const pick = spots.length <= most ? spots : Array.from({ length: most }, (_, j) => spots[Math.floor(j * spots.length / most)]);
+  const bpick = blues.length <= most ? blues : Array.from({ length: most }, (_, j) => blues[Math.floor(j * blues.length / most)]);
+  return { blue: area ? nb / area : 0, yellow: area ? ny / area : 0, glue: pick, blues: bpick };
+}
+
+/* ------------------------------------------------------------- which way round: inner lines and light -- */
+// Two checks that don't depend on guessing the booklet's lighting. Both work inside the outline, where a part seen
+// from the front and from the back differ even when their outlines are the same.
+//  - Inner lines: booklets ink the edges inside a part (where one bit overlaps another, plate rims, creases). The 3D
+//    part gives the same lines (jumps in depth, sharp turns of the surface). They're compared by how near each line
+//    lies to a line in the other picture (a distance map), so a slight offset doesn't spoil it.
+//  - Fitted light: whatever light the booklet used, its shading should follow which way the surface faces. The grey
+//    levels are fitted to the rendered surface directions (an ambient level plus a light direction, least squares);
+//    how much of the shading that explains (R²) says whether this way round is believable.
+
+/** Distance (pixels) from every pixel to the nearest set one: two passes of a 3-4 chamfer. */
+export function distanceMap(on, w, h) {
+  const INF = 1e9, d = new Float32Array(w * h);
+  for (let i = 0; i < w * h; i++) d[i] = on[i] ? 0 : INF;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const i = y * w + x; let v = d[i];
+    if (x > 0) v = Math.min(v, d[i - 1] + 3); if (y > 0) { v = Math.min(v, d[i - w] + 3); if (x > 0) v = Math.min(v, d[i - w - 1] + 4); if (x < w - 1) v = Math.min(v, d[i - w + 1] + 4); } d[i] = v; }
+  for (let y = h - 1; y >= 0; y--) for (let x = w - 1; x >= 0; x--) { const i = y * w + x; let v = d[i];
+    if (x < w - 1) v = Math.min(v, d[i + 1] + 3); if (y < h - 1) { v = Math.min(v, d[i + w] + 3); if (x < w - 1) v = Math.min(v, d[i + w + 1] + 4); if (x > 0) v = Math.min(v, d[i + w - 1] + 4); } d[i] = v; }
+  for (let i = 0; i < w * h; i++) d[i] /= 3;
+  return d;
+}
+/**
+ * A drawing's inside: its inked lines (dark and thin against the shading round them, away from the outline), a
+ * distance map to them, its grey levels, and the pixels fit to read shading from (inside, off the lines, not glue or
+ * blue). Kept with the box.
+ */
+export function drawingInterior(pg, d, maps = null) {
+  const w = d.x1 - d.x0, h = d.y1 - d.y0, g = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const i = ((d.y0 + y) * pg.w + d.x0 + x) * 4; g[y * w + x] = 0.299 * pg.data[i] + 0.587 * pg.data[i + 1] + 0.114 * pg.data[i + 2]; }
+  const r = Math.sqrt(d.area || d.mask.reduce((a, v) => a + v, 0)) / Math.sqrt(Math.PI), keep = Math.max(2, Math.round(r / 18));
+  const inner = erodeN(d.mask, w, h, keep), mean = boxMean(g, w, h, Math.max(3, Math.round(r / 12))), lines = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) lines[i] = inner[i] && g[i] < mean[i] - 18 && g[i] < 150 ? 1 : 0;
+  const near = dilate(lines, w, h, 1), use = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const i = y * w + x, P = (d.y0 + y) * pg.w + d.x0 + x;
+    use[i] = inner[i] && !near[i] && !(maps && (maps.yellow[P] || maps.blue[P])) ? 1 : 0; }
+  let n = 0; for (const v of lines) n += v;
+  return { w, h, lines, n, dt: distanceMap(lines, w, h), grey: g, use, r };
+}
+/**
+ * The inner lines of a rendered part: depth jumps (one bit in front of another) and sharp creases, inside the
+ * outline. depth: 0..1 across the part's depth; normal: 3 numbers a pixel (camera space).
+ */
+export function renderedLines(mask, depth, normal, S, jump = 0.035, crease = 0.77) {
+  const inner = erodeN(mask, S, S, 2), out = new Uint8Array(S * S);
+  for (let y = 1; y < S - 1; y++) for (let x = 1; x < S - 1; x++) {
+    const i = y * S + x; if (!inner[i]) continue;
+    for (const j of [i + 1, i + S]) {
+      if (!mask[j]) continue;
+      const dn = normal[3 * i] * normal[3 * j] + normal[3 * i + 1] * normal[3 * j + 1] + normal[3 * i + 2] * normal[3 * j + 2];
+      if (Math.abs(depth[i] - depth[j]) > jump || dn < crease) { out[i] = 1; break; }
+    }
+  }
+  return out;
+}
+/**
+ * The inner-lines and fitted-light scores of a rendered turn against a drawing. Pictures are lined up by their
+ * middles and sizes (the turn is already in the render). dShape/rShape: { cx, cy, radius } in drawing box pixels /
+ * render pixels. Returns { lines (0..1, or null when the drawing has too few lines), light (R², 0..1) }.
+ */
+export function interiorScores(I, dShape, rMask, rLines, rNormal, rShape, S) {
+  const k = dShape.radius / rShape.radius, toD = (c, r) => [dShape.cx + (c - rShape.cx) * k, dShape.cy + (r - rShape.cy) * k], toR = (x, y) => [rShape.cx + (x - dShape.cx) / k, rShape.cy + (y - dShape.cy) / k];
+  // inner lines: how many of each picture's lines lie near a line of the other (a soft count), then their harmony
+  let lines = null;
+  let nR = 0; for (const v of rLines) nR += v;
+  if (I.n >= 25 && nR >= 8) {
+    const sig = Math.max(1.5, 0.035 * I.r), sigR = sig / k, rdt = distanceMap(rLines, S, S);
+    let p = 0, np = 0; for (let i = 0; i < S * S; i++) if (rLines[i]) { const [x, y] = toD(i % S, (i / S) | 0), X = Math.round(x), Y = Math.round(y); np++;
+      if (X >= 0 && Y >= 0 && X < I.w && Y < I.h) { const dd = I.dt[Y * I.w + X]; p += Math.exp(-((dd / sig) ** 2)); } }
+    let r = 0, nr = 0; const st = Math.max(1, Math.floor(I.n / 2000));
+    for (let i = 0, c = 0; i < I.w * I.h; i++) if (I.lines[i] && (c++ % st === 0)) { const [x, y] = toR(i % I.w, (i / I.w) | 0), X = Math.round(x), Y = Math.round(y); nr++;
+      if (X >= 0 && Y >= 0 && X < S && Y < S) { const dd = rdt[Y * S + X]; r += Math.exp(-((dd / sigR) ** 2)); } }
+    p = np ? p / np : 0; r = nr ? r / nr : 0; lines = p + r > 0 ? 2 * p * r / (p + r) : 0;
+  }
+  // fitted light: grey ≈ a + b·nx + c·ny + d·nz over the drawing's shading pixels that the render covers
+  const A = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]], B = [0, 0, 0, 0], rows = [];
+  const st = Math.max(1, Math.floor(I.w * I.h / 6000));
+  for (let i = 0; i < I.w * I.h; i += st) { if (!I.use[i]) continue; const [x, y] = toR(i % I.w, (i / I.w) | 0), X = Math.round(x), Y = Math.round(y);
+    if (X < 0 || Y < 0 || X >= S || Y >= S) continue; const j = Y * S + X; if (!rMask[j]) continue;
+    // the surface direction there, averaged over a few pixels (a pixel's offset shouldn't swing it)
+    let nx = 0, ny = 0, nz = 0, c = 0; for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) { const XX = X + dx, YY = Y + dy; if (XX < 0 || YY < 0 || XX >= S || YY >= S) continue; const q = YY * S + XX; if (!rMask[q]) continue; nx += rNormal[3 * q]; ny += rNormal[3 * q + 1]; nz += rNormal[3 * q + 2]; c++; }
+    const f = [1, nx / c, ny / c, nz / c], g = I.grey[i]; rows.push([f, g]);
+    for (let a = 0; a < 4; a++) { B[a] += f[a] * g; for (let b = 0; b < 4; b++) A[a][b] += f[a] * f[b]; } }
+  let light = 0, dir = null;
+  if (rows.length >= 40) {
+    for (let a = 0; a < 4; a++) A[a][a] += 1e-3;                                  // steady when a direction hardly varies
+    const coef = solve4(A, B);
+    if (coef) { let mu = 0; for (const [, g] of rows) mu += g; mu /= rows.length; let ss = 0, sr = 0;
+      for (const [f, g] of rows) { const e = g - (coef[0] + coef[1] * f[1] + coef[2] * f[2] + coef[3] * f[3]); sr += e * e; ss += (g - mu) ** 2; }
+      light = ss > 1e-6 ? Math.max(0, 1 - sr / ss) : 0; const L = Math.hypot(coef[1], coef[2], coef[3]) || 1; dir = [coef[1] / L, coef[2] / L, coef[3] / L]; }
+  }
+  return { lines, light, dir, cover: rows.length };
+}
+function solve4(A, b) {
+  const M = A.map((r, i) => [...r, b[i]]);
+  for (let c = 0; c < 4; c++) { let p = c; for (let r = c + 1; r < 4; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r; if (Math.abs(M[p][c]) < 1e-9) return null;
+    [M[c], M[p]] = [M[p], M[c]]; for (let r = 0; r < 4; r++) if (r !== c) { const f = M[r][c] / M[c][c]; for (let k = c; k < 5; k++) M[r][k] -= f * M[c][k]; } }
+  return M.map((r, i) => r[4] / r[i]);
 }
