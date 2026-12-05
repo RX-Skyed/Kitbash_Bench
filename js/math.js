@@ -1835,16 +1835,27 @@ function sprueGeometry(f, gates, bar = 2.6) {
     const c = new THREE.CylinderGeometry(r1, r0, L, seg, 1, true);
     c.translate(0, L / 2, 0); c.applyQuaternion(new THREE.Quaternion().setFromUnitVectors(V(0, 1, 0), d.normalize())); c.translate(a.x, a.y, a.z); gs.push(c);
   };
-  const runner = (x0, y0, x1, y1) => { rod(V(x0, y0, z), V(x1, y1, z), r); ball(x0, y0, z, r); ball(x1, y1, z, r); };
+  const T = bar * 0.55;
+  const disc = (x, y) => { const k = `d${x.toFixed(3)},${y.toFixed(3)}`; if (ends.has(k)) return; ends.set(k, 1); const g = new THREE.CylinderGeometry(r, r, T, 20); g.rotateX(Math.PI / 2); g.translate(x, y, z); gs.push(g); };
+  const runner = f.flat
+    ? (x0, y0, x1, y1) => { const L = Math.hypot(x1 - x0, y1 - y0); if (L > 1e-4) { const g = new THREE.BoxGeometry(L, bar, T); g.rotateZ(Math.atan2(y1 - y0, x1 - x0)); g.translate((x0 + x1) / 2, (y0 + y1) / 2, z); gs.push(g); } disc(x0, y0); disc(x1, y1); }
+    : (x0, y0, x1, y1) => { rod(V(x0, y0, z), V(x1, y1, z), r); ball(x0, y0, z, r); ball(x1, y1, z, r); };
   const { x0, y0, x1, y1 } = f;
   runner(x0, y0, x1, y0); runner(x0, y1, x1, y1); runner(x0, y0, x0, y1); runner(x1, y0, x1, y1);
   for (const y of f.runners) runner(x0, y, x1, y);
   for (const d of f.dividers || []) runner(d.x, d.y0, d.x, d.y1);
+  for (const b of f.bars || []) runner(b[0], b[1], b[2], b[3]);
   // the frame's letter tab, sticking out of the top rim
   { const t = new THREE.BoxGeometry(11, 7, bar * 0.7); t.translate(x0 + 9, y1 + r + 3, z); gs.push(t); rod(V(x0 + 9, y1, z), V(x0 + 9, y1 + r + 0.5, z), r * 0.8); }
   for (const t of f.tags || []) { const g = new THREE.BoxGeometry(t[2] || 5.2, 3.4, bar * 0.55); g.translate(t[0], t[1], z); gs.push(g); }
   for (const g of gates) {
     const a = V(...g.a), b = V(...g.b);
+    if (f.flat) {                                                   // a flat gate, narrowing to the piece
+      const d = b.clone().sub(a), L = d.length(); if (!(L > 1e-4)) continue;
+      const w0 = g.r0 * 1.5, w1 = g.r1 * 1.6, h = T * 0.7, sh = new THREE.Shape([new THREE.Vector2(0, -w0 / 2), new THREE.Vector2(L, -w1 / 2), new THREE.Vector2(L, w1 / 2), new THREE.Vector2(0, w0 / 2)]);
+      const e = new THREE.ExtrudeGeometry(sh, { depth: h, bevelEnabled: false }); e.translate(0, 0, -h / 2);
+      e.applyQuaternion(new THREE.Quaternion().setFromUnitVectors(V(1, 0, 0), d.clone().normalize())); e.translate(a.x, a.y, a.z); gs.push(e); continue;
+    }
     rod(a, b, g.r0, g.r1, 14);                                      // thick at the runner, narrowing to the piece
     ball(a.x, a.y, a.z, g.r0 * 1.15);                               // a rounded root where it leaves the runner
     ball(b.x, b.y, b.z, g.r1);

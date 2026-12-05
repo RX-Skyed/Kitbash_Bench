@@ -10,15 +10,18 @@ import { buildClean } from './clean.js';
 import { buildBurst } from './burst.js';
 import { buildGrowBall, buildWarp } from './grow.js';
 import { buildRemesh } from './remesh.js';
+import { buildGapFill, buildPlug } from './gapfill.js';
 const ready = (async () => {
   const M = await Module({ locateFile: f => new URL('./vendor/' + f, import.meta.url).href }); M.setup(); return M;
 })();
 self.onmessage = async e => {
-  const { id, jobs, opts, relief, crack, split, ooze, clean, burst, growball, warp, remesh } = e.data;
+  const { id, jobs, opts, relief, crack, split, ooze, clean, burst, growball, warp, remesh, gapfill, plug } = e.data;
   try {
     const M = await ready;
     if (relief) { const r = buildRelief(M, relief); self.postMessage({ id, out: r }, [r.positions.buffer]); return; }
     if (crack) { const r = buildCrack(M, crack); self.postMessage({ id, out: r }, [r.positions.buffer]); return; }
+    if (plug) { const r = buildPlug(M, plug); self.postMessage({ id, out: r }, [r.positions.buffer]); return; }
+    if (gapfill) { const r = buildGapFill(M, gapfill); self.postMessage({ id, out: r }, [r.positions.buffer]); return; }
     if (remesh) { const r = buildRemesh(M, remesh); self.postMessage({ id, out: r }, [r.positions.buffer]); return; }
     if (growball) { const r = buildGrowBall(M, growball); self.postMessage({ id, out: r }, [r.positions.buffer]); return; }
     if (warp) { const r = buildWarp(warp); self.postMessage({ id, out: r }, [r.positions.buffer]); return; }

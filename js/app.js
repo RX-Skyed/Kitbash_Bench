@@ -10,6 +10,8 @@ import { LineSegmentsGeometry } from 'three/addons/lines/LineSegmentsGeometry.js
 import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
 import { computeBoundsTree, acceleratedRaycast, INTERSECTED, NOT_INTERSECTED } from 'three-mesh-bvh';
 import { soupFromSTL, stlFromSoup } from './solid.js';
+import * as Simp from './simplify.js';
+import { distanceToMask } from './gapfill.js';
 import { inkField, blurField, otsu, traceOutline } from './relief.js';
 import {
   V,
@@ -353,6 +355,7 @@ const PLASTICS = {
   'black-primer': { name: 'Black primer', color: '#28292b', rough: 0.92 },
   'grey-primer': { name: 'Grey primer', color: '#7b7d80', rough: 0.92 },
   'white-primer': { name: 'White primer', color: '#dedcd6', rough: 0.92 },
+  'pile-of-shame': { name: 'Pile of Shame', color: '#84888c', rough: 0.86, metal: 0, matte: true },
 };
 const PAINTS = [['Chalk white', '#e9e6dc'], ['Bone', '#d2c49a'], ['Skin', '#d9a383'], ['Leather', '#7a4b2a'], ['Rust', '#8e3d1f'], ['Blood red', '#8a1414'], ['Bright red', '#c0262b'],
   ['Orange', '#d9661f'], ['Ochre', '#c99a2e'], ['Yellow', '#e2c13b'], ['Moss green', '#5a6b2e'], ['Sickly green', '#8a9a3c'], ['Forest green', '#2f4a2a'], ['Teal', '#2b6b6b'],
@@ -375,7 +378,7 @@ const hexBytes = h => { const v = parseInt(h.slice(1), 16); return [(v >> 16) & 
 function refreshPaint(m, range) {
   const pt = m.userData.part, mat = m.material, base = _c.set(baseColor(m));        // linear
   const br = base.r, bg = base.g, bb = base.b;
-  mat.roughness = plastic().rough;
+  mat.roughness = plastic().rough; mat.metalness = plastic().metal ?? 0.05;
   if (!pt.paint) {
     if (mat.vertexColors) { mat.vertexColors = false; mat.needsUpdate = true; }
     if (m.geometry.attributes.color && m.geometry.userData.owner === m.uuid) m.geometry.deleteAttribute('color');
@@ -395,7 +398,8 @@ function refreshPaint(m, range) {
 const sprueColor = () => plastic().color || '#c9ccce';
 function applyPlastic() {
   for (const m of liveParts()) refreshPaint(m);
-  if (typeof sprueMat !== 'undefined') { sprueMat.color.set(sprueColor()); sprueMat.roughness = Math.min(plastic().rough, 0.6); }
+  if (typeof sprueMat !== 'undefined') { sprueMat.color.set(sprueColor()); sprueMat.roughness = plastic().matte ? plastic().rough : Math.min(plastic().rough, 0.6); sprueMat.metalness = plastic().metal ?? 0; }
+  if ($('menu-sprue-photo')) $('menu-sprue-photo').hidden = $('set-plastic')?.value !== 'pile-of-shame';
   if (typeof renderOutliner === 'function') renderOutliner();
 }
 const brush = { color: '#8a1414', stroke: null };
@@ -426,7 +430,7 @@ function paintAt(m, wp, face = -1) {
     const i = ix[3 * face + k]; P[4*i] = cr; P[4*i+1] = cg; P[4*i+2] = cb; P[4*i+3] = 255; lo = Math.min(lo, i); hi = Math.max(hi, i); }
   if (hi >= 0) refreshPaint(m, [lo, hi]);
 }
-/** The colour showing at a point on a part (for Alt-click). */
+/** The colour showing at a point on a part (for Alt+click). */
 function colourAt(hit) {
   const m = hit.object, pt = m.userData.part, ix = m.geometry.index.array, f = hit.faceIndex * 3;
   const pos = m.geometry.attributes.position.array, lp = hit.point.clone().applyMatrix4(m.matrixWorld.clone().invert());
@@ -572,7 +576,7 @@ function setAxesEdit(on) {
   axesEdit = on; document.querySelectorAll('#affect button').forEach(b => b.setAttribute('aria-pressed', String((b.dataset.v === 'axes') === on)));
   if (on && !['move', 'rotate'].includes(tool)) setTool('rotate');
   syncGizmo(); renderPartPanel();
-  if (on) toast('Editing axes: Rotate (R) turns the part\'s X, Y and Z, Move (G) moves its origin. The part stays where it is.');
+  if (on) toast('Editing axes: Rotate (R) turns the part\'s X, Y and Z, Move (G) moves its origin.');
 }
 function axesSquareToWorld(m) { pushUndo(); setPartFrame(m, new THREE.Quaternion()); afterAxes(m); toast(`${m.name}'s axes now line up with the world's.`); }
 function axesReset(m) { pushUndo(); delete m.userData.part.axes; delete m.userData.part.pivot; afterAxes(m); toast(`${m.name}'s axes and origin are back as the file had them.`); }
@@ -903,16 +907,18 @@ function snapshot() {
     rest: o.userData.joint ? o.userData.joint.rest.clone() : null, jd: o.userData.joint ? { type: o.userData.joint.type || 'pinned', restPos: o.userData.joint.restPos.clone(), min: o.userData.joint.min, max: o.userData.joint.max, axis: o.userData.joint.axis || null, axisName: o.userData.joint.axisName || '', pointOff: o.userData.joint.pointOff || null, partOff: o.userData.joint.partOff || null } : null, off: !!o.userData.optOff,
     paint: o.userData.part?.paint || null, fill: o.userData.part?.fill || null,
     mods: o.userData.part?.mods ? JSON.parse(JSON.stringify(o.userData.part.mods)) : null, base: o.userData.part?.base || null, owner: o.userData.part?.owner || null,
-    ooze: o.userData.part?.ooze ? JSON.parse(JSON.stringify(o.userData.part.ooze)) : null, grower: o.userData.part?.grower ? JSON.parse(JSON.stringify(o.userData.part.grower)) : null, prim: o.userData.part?.prim ? { ...o.userData.part.prim } : null, axes: o.userData.part?.axes ? [...o.userData.part.axes] : null, pivot: o.userData.part?.pivot ? [...o.userData.part.pivot] : null, noGrow: o.userData.part?.noGrow ? [...o.userData.part.noGrow] : null }));
+    ooze: o.userData.part?.ooze ? JSON.parse(JSON.stringify(o.userData.part.ooze)) : null, grower: o.userData.part?.grower ? JSON.parse(JSON.stringify(o.userData.part.grower)) : null, prim: o.userData.part?.prim ? { ...o.userData.part.prim } : null, plug: o.userData.part?.plug ? JSON.parse(JSON.stringify(o.userData.part.plug)) : null, axes: o.userData.part?.axes ? [...o.userData.part.axes] : null, pivot: o.userData.part?.pivot ? [...o.userData.part.pivot] : null, noGrow: o.userData.part?.noGrow ? [...o.userData.part.noGrow] : null }));
   snap.options = JSON.parse(JSON.stringify(options));
   snap.sprues = sprues ? JSON.parse(JSON.stringify(sprues)) : null;
   snap.kit = kit ? JSON.parse(JSON.stringify(kit)) : null;
   snap.magnets = JSON.parse(JSON.stringify(magnets));
   snap.links = JSON.parse(JSON.stringify(links));
   snap.refs = JSON.parse(JSON.stringify(refs));
+  snap.groups = JSON.parse(JSON.stringify(bgroups));
   return snap;
 }
 function restore(snap) {
+  try { spMap(false); sp.done = []; $('sp-mapl').hidden = true; } catch (e) {}
   if (typeof clearOrgTags === 'function') try { clearOrgTags(); } catch (e) {}
   [...parts, ...joints].forEach(o => o.parent && o.parent.remove(o));
   for (const e of snap) {
@@ -925,6 +931,7 @@ function restore(snap) {
       pt.mods = e.mods ? JSON.parse(JSON.stringify(e.mods)) : null; pt.base = e.base; if (e.owner) pt.owner = e.owner; else delete pt.owner;
       if (e.ooze) pt.ooze = JSON.parse(JSON.stringify(e.ooze)); else delete pt.ooze;
       if (e.prim) pt.prim = { ...e.prim }; else delete pt.prim;
+      if (e.plug) pt.plug = JSON.parse(JSON.stringify(e.plug)); else delete pt.plug;
       if (e.axes) pt.axes = [...e.axes]; else delete pt.axes; if (e.pivot) pt.pivot = [...e.pivot]; else delete pt.pivot;
       if (e.grower) pt.grower = JSON.parse(JSON.stringify(e.grower)); else delete pt.grower; styleDraft(e.o, !!pt.grower?.draft); if (e.noGrow) pt.noGrow = [...e.noGrow]; else delete pt.noGrow; }
   }
@@ -934,6 +941,7 @@ function restore(snap) {
   if (snap.links) links = JSON.parse(JSON.stringify(snap.links));
   if (connSel && !(connSel.kind === 'joint' ? snap.some(e => e.o.uuid === connSel.id && e.o.userData.joint) : links.some(l => l.id === connSel.id))) connSel = null;
   if (snap.refs && JSON.stringify(snap.refs) !== JSON.stringify(refs)) { refs = JSON.parse(JSON.stringify(snap.refs)); rebuildRefs(); if (benchSel?.kind === 'ref' && !refById(benchSel.k)) { benchSel = null; benchMark.visible = false; } }
+  if (snap.groups) { bgroups = JSON.parse(JSON.stringify(snap.groups)); if (!bgById(bgActive)) bgActive = null; try { bgDraw(); renderGroups(); } catch (e) {} }
   if ('kit' in snap && JSON.stringify(snap.kit) !== JSON.stringify(kit)) { kit = snap.kit ? JSON.parse(JSON.stringify(snap.kit)) : null; buildKit(); }
   scene.updateMatrixWorld(true);
 }
@@ -1024,12 +1032,12 @@ function clearFx() { while (fx.children.length) { const c = fx.children.pop(); i
 function updateStep() {
   const el = $('step');
   if (!SNAP_STEPS[tool]) {
-    const msgs = { select: "Click a part to select it. Ctrl-click or Ctrl-drag to select several", move: "Select parts, then drag the arrows (Ctrl-click to add)", rotate: "Select parts, then drag the rings (Ctrl-click to add)",
+    const msgs = { select: "Click a part to select it. Ctrl+click or Ctrl+drag to select several", move: "Select parts, then drag the arrows (Ctrl+click to add)", rotate: "Select parts, then drag the rings (Ctrl+click to add)",
                    pose: "Click a jointed part, then drag the rings to pose it around its joint",
                    ORIENT: "Click a face to lay it flat or square it to the X, Y, Z planes",
                    MAGNET: "Click where two parts meet to set a pair of magnet holes, one in each. Not touching yet? Click one part, then the other",
                    LUCKY: luckyFirst ? `Now click the part ${luckyFirst.name} fits onto` : selection.length === 2 ? `Click the part that moves, then the part it fits onto. Enter: fit ${selection[0].name} onto ${selection[1].name}` : "Click the part that moves, then the part it fits onto. The bench works out how they go together",
-                   paint: "Drag on a part to paint it. Alt-click picks up a colour; drag off the parts to turn the view" };
+                   paint: "Drag on a part to paint it. Alt+click picks up a colour; drag off the parts to turn the view" };
     el.hidden = false; $('step-count').textContent = ''; $('step-side').style.background = 'var(--muted)';
     $('step-text').textContent = msgs[tool]; $('step-hint').textContent = ''; return;
   }
@@ -1479,7 +1487,7 @@ async function startLucky(op) {
 // step with Lucky, preferring the fit that turns the parts the way the booklet shows them. No AI: outlines and
 // shading against the paper, ruled lines for the steps, and each part's outline from 300 directions.
 // ---------------------------------------------------------------------------
-const bk = { pages: [], info: [], items: [], bubbleArea: new Map(), colours: { ...Booklet.COLOURS, yHue: [...Booklet.COLOURS.yHue] }, coloursOk: false, maps: [], showColours: false, pickColour: null, bank: null, bankKey: '', page: 0, sel: -1, drag: null, building: false, stop: false };
+const bk = { pages: [], info: [], items: [], spruePages: [], bubbleArea: new Map(), colours: { ...Booklet.COLOURS, yHue: [...Booklet.COLOURS.yHue] }, coloursOk: false, maps: [], showColours: false, pickColour: null, bank: null, bankKey: '', page: 0, sel: -1, drag: null, building: false, stop: false };
 const BK_COLORS = ['#e8a33d', '#5fbf8f', '#6aa6e8', '#d46ad4', '#e86a6a', '#b8c94a', '#4ac9c9', '#c98a4a'];
 /** Each loaded part's outline from 300 directions (in its own frame), drawn small with a second renderer. */
 /** A renderer for drawing parts the way the booklets do: light grey, lit from the upper left with a weak fill. */
@@ -1560,14 +1568,16 @@ async function openBooklet(files) {
   if (!files?.length) return;
   loading.show('Reading the booklet');
   try {
-    bk.pages = await Booklet.loadPages([...files], 144, (f, t) => loading.set(f * 0.5, t)); bk.fileName = files.length === 1 ? files[0].name : '';
-    bk.info = []; bk.items = [];
-    for (let i = 0; i < bk.pages.length; i++) { loading.set(0.5 + 0.2 * i / bk.pages.length, `Finding the parts on page ${i + 1}…`); await nextFrame(); bk.info.push(Booklet.findDrawings(bk.pages[i])); }
+    const pages = await Booklet.loadPages([...files], 144, (f, t) => loading.set(f * 0.5, t)); bk.fileName = files.length === 1 ? files[0].name : '';
+    const info = []; bk.items = bk.items.filter(it => it.sprue);
+    for (let i = 0; i < pages.length; i++) { loading.set(0.5 + 0.2 * i / pages.length, `Finding the parts on page ${i + 1}…`); await nextFrame(); info.push(Booklet.findDrawings(pages[i])); }
+    setBookPages(pages, info);
     await readBooklet((f, t) => loading.set(0.7 + 0.3 * f, t));
   } catch (e) { console.error(e); toast(`Couldn't read that booklet: ${e.message}`, 'bad'); }
   finally { loading.hide(); }
-  bk.page = Math.max(0, bk.items.length ? bk.items[0].page : 0); bk.sel = -1; bk.coloursOk = false; drawBooklet();
+  { const first = bk.items.find(it => !it.sprue); bk.page = Math.max(0, first ? first.page : 0); } bk.sel = -1; bk.coloursOk = false; drawBooklet();
   if (bk.items.length) toast('Read it. Check the boxes, and the colours (Colours…) before building.');
+  if (kit?.sprues?.length && !bk.spruePages.length) { const pg = bk.page; await kitSprues(); bk.page = pg; drawBooklet(); }
 }
 /** Match every drawing found against the loaded parts, and number the steps across the booklet. */
 /** A drawing's colours, and what they say about it: holding blue, an unnumbered drawing is the model so far. */
@@ -1584,13 +1594,14 @@ function recolour() {
 async function readBooklet(progress) {
   if (!liveParts().length) { toast('Load the parts first, then the booklet: it matches the drawings to them.', 'bad'); }
   const bank = liveParts().length ? await silhouetteBank((f, t) => progress?.(f * 0.5, t)) : [];
-  bk.items = bk.items.filter(it => it.manual);           // boxes you drew stay; the found ones are found again
+  bk.items = bk.items.filter(it => it.manual || it.sprue);           // boxes you drew stay, and the sprues' parts; the found ones are found again
   let step = 0, model = 0;
   // where the instructions start: the first title bar (a model's name) on a page that isn't a photo; the cover, the
   // painted photos and the key to the symbols above that bar are skipped
-  const photo = p => bk.info[p].tone > 0.38, p0 = bk.info.findIndex((inf, p) => !photo(p) && inf.titles.length);
+  const photo = p => bk.info[p].tone > 0.38, p0 = bk.info.findIndex((inf, p) => !inf.sprue && !photo(p) && inf.titles.length);
   const skip = (p, d) => photo(p) || (p0 >= 0 && (p < p0 || (p === p0 && d.y1 <= bk.info[p0].titles[0].y1)));
   for (let p = 0; p < bk.pages.length; p++) {
+    if (bk.info[p]?.sprue) continue;                        // a sprue photo: read apart (readSprue)
     const inf = bk.info[p], page = bk.pages[p], mine = bk.items.filter(it => it.page === p);
     let found = [];
     if (!photo(p) && !(p0 >= 0 && p < p0)) {
@@ -1624,12 +1635,15 @@ async function readBooklet(progress) {
   for (const d of bk.items) if (d.stepKey) d.step = idx.get(d.stepKey.join(','));
   sizeScores();
   if (bank.length) await shadedReorder(bank, (f, t) => progress?.(0.7 + 0.25 * f, t));
+  for (const it of bk.items) if (!it.sprue) for (const m of it.matches || []) m.iouNS = m.iou;
+  if (bank.length && bk.spruePages.length) { for (const it of bk.items) if (it.sprue) it.matches = null; await matchSprues(bank); }
+  sprueBoost();
   assignParts();
   // which way round each matched part is drawn: the outline alone can't tell front from back (the same outline,
   // mirrored, turned), so the likeliest few turns are each settled by small steps and the shading decides
   // Twice: first each on its own, then again once the booklet's light is known from the surest of them (every
   // drawing in a booklet is lit the same way, so a turn that needs light from elsewhere is the wrong one).
-  const placed = bk.items.filter(it => it.part && !it.match?.R); bk.light = null;
+  const placed = bk.items.filter(it => it.part && !it.sprue && !it.match?.R); bk.light = null;
   for (let pass = 0; pass < 2 && placed.length; pass++) {
     const found = [];
     for (let k = 0; k < placed.length; k++) {
@@ -1648,7 +1662,7 @@ async function readBooklet(progress) {
  * fits the page's scale) (Kit Assembler's rule).
  */
 function sizeScores() {
-  const its = bk.items.filter(it => it.matches?.length && it.rpx), best = it => it.matches[0].rmm ? it.rpx / it.matches[0].rmm : 0;
+  const its = bk.items.filter(it => it.matches?.length && it.rpx && !it.sprue), best = it => it.matches[0].rmm ? it.rpx / it.matches[0].rmm : 0;
   const med = a => { const v = a.filter(x => x > 0).sort((p, q) => p - q); return v.length ? v[v.length >> 1] : 0; };
   const overall = med(its.filter(it => !it.result).map(best));
   for (const it of its) {
@@ -1666,7 +1680,7 @@ function sizeScores() {
  * counts 15%, the outline the rest).
  */
 async function shadedReorder(bank, progress) {
-  const its = bk.items.filter(it => it.matches?.length && !it.result), rr = bookletRenderer(128), TOP = 6, STEP = 8 * Math.PI / 180;
+  const its = bk.items.filter(it => it.matches?.length && !it.result && !it.sprue), rr = bookletRenderer(128), TOP = 6, STEP = 8 * Math.PI / 180;
   const turns = [new THREE.Quaternion()]; for (const ax of [V(1, 0, 0), V(0, 1, 0), V(0, 0, 1)]) for (const sg of [-1, 1]) turns.push(new THREE.Quaternion().setFromAxisAngle(ax, sg * STEP));
   for (let k = 0; k < its.length; k++) {
     const it = its[k], drawn = Booklet.drawingShade(bk.pages[it.page], it);
@@ -1686,13 +1700,13 @@ async function shadedReorder(bank, progress) {
 function assignParts() {
   // how sure (Kit Assembler's confidences): a candidate whose mismatch (1 − score) is k times the best one's gets
   // e^(−3(k − 1)) of its weight, shared out to add up to 1 per drawing, and likewise per part across the drawings
-  const used = new Set(bk.items.filter(it => it.chosen && it.part).map(it => it.part)), live = bk.items.filter(it => !it.chosen && !it.result && it.matches?.length);
+  const used = new Set(bk.items.filter(it => it.chosen && it.part && !it.sprue).map(it => it.part)), live = bk.items.filter(it => !it.chosen && !it.result && !it.sprue && it.matches?.length);
   const conf = list => { const mis = list.map(x => Math.max(1 - x, 0.005)), lo = Math.min(...mis), wts = mis.map(v => Math.exp(-3 * (v / lo - 1))), s = wts.reduce((a, b) => a + b, 0); return wts.map(v => v / s); };
   const colOf = new Map();
   for (const it of live) for (const m of it.matches) { if (!colOf.has(m.key)) colOf.set(m.key, []); colOf.get(m.key).push({ it, m }); }
   for (const [, list] of colOf) conf(list.map(o => o.m.iou)).forEach((c, k) => { list[k].m.colConf = c; });
   const pairs = [];
-  for (const it of bk.items) if (!it.chosen) { it.part = null; it.unsure = false; it.match = it.matches?.[0] || null; }
+  for (const it of bk.items) if (!it.chosen && !it.sprue) { it.part = null; it.unsure = false; it.match = it.matches?.[0] || null; }
   for (const it of live) { const c = conf(it.matches.map(m => m.iou)); it.matches.forEach((m, k) => { m.conf = c[k]; m.margin = c[k] - (c[k === 0 ? 1 : 0] ?? 0); pairs.push({ it, m, sure: c[k] * (0.75 + 0.25 * (m.colConf ?? 1)) }); }); }
   pairs.sort((a, b) => b.sure - a.sure);
   const clear = ({ m }) => m.conf >= 0.5 && m.margin >= 0.2;
@@ -1706,6 +1720,98 @@ function assignParts() {
   for (const pr of pairs) if (clear(pr) && ok(pr.it) && !pr.it.part && !used.has(pr.m.key)) { pr.it.part = pr.m.key; pr.it.match = pr.m; pr.it.unsure = false; used.add(pr.m.key); }
   for (const pr of pairs) if (ok(pr.it) && !pr.it.part && !used.has(pr.m.key) && pr.m.iou >= 0.5) { pr.it.part = pr.m.key; pr.it.match = pr.m; pr.it.unsure = true; used.add(pr.m.key); }
 }
+/* ------------------------------------------------------------------------------------------- sprue photos -- */
+// The kit makers' photos of the sprues: every part lies flat on its frame, at one scale, with its number moulded
+// beside it, the same number the booklet prints. Each part found on a sprue is matched to the loaded files (its
+// outline and shading against 300 views of each), the drawn sizes are held to the photo's one scale, and the booklet's
+// drawing with the same number is a second view the file has to fit too. The files are then shared out one to a part
+// (the best overall assignment), and each number's file steers the booklet's matching.
+/** The booklet's pages, then the sprue photos after them. */
+function setBookPages(pages, info) {
+  bk.pages = [...pages, ...bk.spruePages.map(x => x.pg)]; bk.info = [...info, ...bk.spruePages.map(x => x.info)];
+  for (const it of bk.items) if (it.sprue) it.page = pages.length + it.sp;
+}
+const bookPageCount = () => bk.pages.length - bk.spruePages.length;
+async function openSprues(files) {
+  if (!files?.length) return;
+  const nb = bookPageCount(); let found = 0, numbered = 0;
+  loading.show('Reading the sprues');
+  try {
+    const pages = await Booklet.loadPages([...files], 144, (f, t) => loading.set(f * 0.2, t));
+    for (let k = 0; k < pages.length; k++) {
+      const pg = pages[k]; loading.set(0.2 + 0.2 * k / pages.length, `Finding the parts on ${pg.name}…`); await nextFrame();
+      const r = Booklet.findSprue(pg), sp = bk.spruePages.length;
+      bk.spruePages.push({ pg, name: pg.name, info: { sprue: true, name: pg.name, nums: r.nums, runner: r.runner, lines: r.lines, w: pg.w, h: pg.h, titles: [], seps: [], drawings: [], bubbles: [] } });
+      for (const q of r.parts) { bk.items.push({ x0: q.x0, y0: q.y0, x1: q.x1, y1: q.y1, mask: q.mask, area: q.area, page: 0, sp, sprue: true, n: q.n ?? null, txt: q.txt || '', step: -1, model: -1 }); found++; if (q.n != null) numbered++; }
+    }
+    setBookPages(bk.pages.slice(0, nb), bk.info.slice(0, nb));
+    if (liveParts().length) { const bank = await silhouetteBank((f, t) => loading.set(0.4 + 0.4 * f, t)); loading.set(0.8, 'Matching the sprue parts to the files…'); await nextFrame(); await matchSprues(bank); await sprueChanged(false); }
+  } catch (e) { console.error(e); toast(`Couldn't read that sprue picture: ${e.message}`, 'bad'); }
+  finally { loading.hide(); }
+  bk.page = bookPageCount() + Math.max(0, bk.spruePages.length - files.length); bk.sel = -1; drawBooklet();
+  if (found) toast(`Found ${found} parts on the sprue${files.length > 1 ? 's' : ''}, ${numbered} with their numbers read.`);
+}
+/** Load the kit's sprue photos (from its folder) if they aren't loaded yet. */
+async function kitSprues() {
+  if (!kit?.sprues?.length || bk.spruePages.length) return;
+  const files = kit.sprues.map(x => { const a = assets.get(x.asset); return a && new File([a.data.slice(0)], x.name, { type: a.type }); }).filter(Boolean);
+  if (files.length) await openSprues(files);
+}
+async function matchSprues(bank) {
+  const its = bk.items.filter(it => it.sprue);
+  for (let k = 0; k < its.length; k++) { const it = its[k]; if (it.matches) continue;
+    const sh = Booklet.drawingShape(bk.pages[it.page], it); it.rpx = sh?.radius || 0; it.matches = sh ? Booklet.matchShape(bank, sh).map(m => ({ ...m })) : [];
+    if (k % 4 === 3) await nextFrame(); }
+  // one scale for each photo: the parts lie flat, side by side
+  const med = a => { const v = a.filter(x => x > 0).sort((p, q) => p - q); return v.length ? v[v.length >> 1] : 0; };
+  for (const sp of new Set(its.map(o => o.sp))) {
+    const mine = its.filter(o => o.sp === sp && o.matches.length && o.rpx), scale = med(mine.map(o => o.matches[0].rmm ? o.rpx / o.matches[0].rmm : 0));
+    for (const o of mine) for (const m of o.matches) { const ratio = m.rmm ? o.rpx / m.rmm : 0; m.size = ratio && scale ? Math.exp(-((Math.log(ratio / scale) / 0.3) ** 2)) : 0; m.one = m.sim * (0.6 + 0.4 * m.size); }
+  }
+  // the second view: the booklet's drawing with the same number (its own likeness, before any sprue hint)
+  const book = new Map(); for (const it of bk.items) if (!it.sprue && it.n && !it.result && it.matches?.length && !book.has(String(it.n))) book.set(String(it.n), it);
+  for (const o of its) {
+    const b = o.n != null && book.get(String(o.n)), bm = b && new Map(b.matches.map(m => [m.key, m.iouNS ?? m.iou]));
+    for (const m of o.matches) { m.one ??= m.sim; m.book = bm ? bm.get(m.key) ?? 0 : null; m.iou = m.book == null ? m.one : 0.55 * m.one + 0.45 * m.book; }
+    o.twoViews = !!bm; o.matches.sort((a, c) => c.iou - a.iou);
+  }
+  // one file to a part, the best sharing-out over every sprue (parts you picked keep theirs)
+  const fixed = its.filter(o => o.chosen), taken = new Set(fixed.map(o => o.part).filter(Boolean)), rows = its.filter(o => !o.chosen && o.matches?.length), keys = bank.map(b => b.key).filter(k => !taken.has(k));
+  for (const o of its.filter(o => !o.chosen)) { o.part = null; o.match = null; o.unsure = false; o.sure = 0; }
+  if (rows.length && keys.length) {
+    const cost = rows.map(o => { const mm = new Map(o.matches.map(m => [m.key, m.iou])); return keys.map(k => 1 - (mm.get(k) ?? 0)); }), col = Booklet.assign(cost);
+    rows.forEach((o, i) => {
+      const k = col[i] >= 0 ? keys[col[i]] : null, m = k && o.matches.find(x => x.key === k); if (!m || m.iou < 0.3) return;
+      const mis = o.matches.map(x => Math.max(1 - x.iou, 0.005)), lo = Math.min(...mis), wts = mis.map(v => Math.exp(-3 * (v / lo - 1))), sum = wts.reduce((a, c) => a + c, 0);
+      o.part = k; o.match = m; o.sure = wts[o.matches.indexOf(m)] / sum; o.unsure = o.sure < 0.5;
+    });
+  }
+  for (const o of fixed) o.sure = 1;
+}
+/** Each sprue number's file steers the booklet's drawing with that number (a big lift for that file). */
+function sprueBoost() {
+  const by = new Map();
+  for (const o of bk.items) if (o.sprue && o.part && o.n != null) { const k = String(o.n), was = by.get(k);
+    if (was === undefined) by.set(k, { key: o.part, sure: o.chosen ? 1 : o.sure || 0.5 }); else if (was && was.key !== o.part) by.set(k, null); }   // the same number on two sprues: no hint
+  for (const it of bk.items) {
+    if (it.sprue || !it.matches?.length) continue;
+    const hint = it.n != null ? by.get(String(it.n)) : null; it.sprueKey = hint?.key || null;
+    for (const m of it.matches) { const base = m.iouNS ?? m.iou; m.iouNS = base; m.iou = base + (hint && m.key === hint.key ? 0.2 + 0.3 * hint.sure : 0); }
+    it.matches.sort((a, c) => c.iou - a.iou);
+  }
+}
+/** The sprue's answers changed: the booklet's drawings are shared out again; those whose part changed are turned to fit. */
+async function sprueChanged(redraw = true) {
+  sprueBoost();
+  const before = new Map(bk.items.filter(it => !it.sprue).map(it => [it, { part: it.part, match: it.match, tie: it.turnTie, unsure: it.unsure }]));
+  assignParts();
+  const changed = [];
+  for (const [it, b] of before) { if (it.part && it.part === b.part) { it.match = b.match; it.turnTie = b.tie; } else if (it.part) changed.push(it); }
+  for (const o of bk.items) if (o.sprue) { const b = o.part && o.n == null && bk.items.find(x => !x.sprue && x.part === o.part && x.n); o.nBook = b ? b.txt : ''; }
+  if (bk.bank) for (const it of changed) { $('bw-status').textContent = `Turning ${bkName(it.part)} to fit its drawing…`; const r = await bestDrawnTurn(it, it.part); if (r) { setTurn(it, r.R, { iou: it.match?.iou }, false); it.turnTie = r.tie ? Array.from(r.tie.elements) : null; } }
+  if (redraw) drawBooklet();
+}
+async function sprueRefresh() { if (!liveParts().length) { drawBooklet(); return; } const bank = await silhouetteBank(); await matchSprues(bank); await sprueChanged(); }
 const overlapBox = (a, b) => { const ix = Math.max(0, Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0)), iy = Math.max(0, Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0)); return ix * iy / Math.min((a.x1 - a.x0) * (a.y1 - a.y0), (b.x1 - b.x0) * (b.y1 - b.y0)); };
 function bkName(uuid) { return partById(uuid)?.name || '?'; }
 /**
@@ -1847,7 +1953,7 @@ function bookletTurner(it, anchor) {
   const pop = document.createElement('div'); pop.className = 'bw-picker bw-turner'; pop.setAttribute('role', 'dialog'); pop.setAttribute('aria-label', 'Which way round is it drawn?');
   const head = document.createElement('div'), cv = drawingCrop(it); head.className = 'bw-ph';
   const cur = document.createElement('img'); cur.className = 'bw-cur'; cur.alt = 'As it stands';
-  const ht = document.createElement('div'); ht.innerHTML = `<b>Which way round is it drawn?</b><small></small>`; ht.querySelector('small').textContent = `${bkName(it.part)}: the drawing, then the part as the build will take it. Each way round is scored by its outline, its inner lines (the inked edges) and how well a fitted light explains the shading. Pick the one that matches, nudge it, or let it fit itself.`;
+  const ht = document.createElement('div'); ht.innerHTML = `<b>Which way round is it drawn?</b><small></small>`; ht.querySelector('small').textContent = `${bkName(it.part)}: the drawing, then the part as the build will take it.`;
   const close = document.createElement('button'); close.type = 'button'; close.className = 'icon-btn'; close.textContent = '×'; close.setAttribute('aria-label', 'Close');
   head.append(cv, cur, ht, close); pop.append(head);
   const refresh = () => { cur.src = partThumb(it.part, it.match); drawBooklet(); host.append(pop); };
@@ -1859,7 +1965,7 @@ function bookletTurner(it, anchor) {
   nudge('↑', 'Tip its top 15° away', V(1, 0, 0), -15); nudge('↓', 'Tip its top 15° towards you', V(1, 0, 0), 15);
   nudge('←', 'Swing it 15° to the left', V(0, 1, 0), -15); nudge('→', 'Swing it 15° to the right', V(0, 1, 0), 15);
   nudge('⇄', 'Turn it round: front to back', V(0, 1, 0), 180); nudge('⇅', 'Turn it over: top to bottom', V(1, 0, 0), 180);
-  const fit = document.createElement('button'); fit.type = 'button'; fit.className = 'btn primary'; fit.textContent = 'Fit to the drawing'; fit.title = 'Find the way round that looks most like the drawing (outline and shading): the likeliest few, and the way it is now, each tilted in small steps';
+  const fit = document.createElement('button'); fit.type = 'button'; fit.className = 'btn primary'; fit.textContent = 'Fit to the drawing'; fit.title = 'Find the way round that looks most like the drawing (outline and shading).';
   fit.addEventListener('click', async () => { fit.disabled = true; fit.textContent = 'Fitting…'; await nextFrame(); const r = await bestDrawnTurn(it, it.part, drawnRotation(bk.bank, it));
     if (r) { setTurn(it, r.R, { iou: r.score }); if (r.tie) it.turnTie = Array.from(r.tie.elements); toast(r.tie ? 'Two ways round fit the drawing about equally (front and back, most likely): the two are marked below, pick the one that matches.' : `Fitted: outline ${Math.round(r.outline * 100)}%, inner lines ${r.lines == null ? '–' : Math.round(r.lines * 100) + '%'}, light ${Math.round(r.light * 100)}%.`, r.tie ? '' : 'ok'); } fit.disabled = false; fit.textContent = 'Fit to the drawing'; refresh(); });
   const bench = document.createElement('button'); bench.type = 'button'; bench.className = 'btn'; bench.textContent = 'Turn it on the bench like this'; bench.title = 'Turn the part itself so the front view shows it the way the booklet draws it';
@@ -1876,7 +1982,7 @@ function bookletTurner(it, anchor) {
   setTimeout(() => {
     const ch = turnChoices(it, it.part); grid.innerHTML = '';
     if (!ch.length) { grid.innerHTML = '<p class="note">No pictures of this part to compare with yet.</p>'; return; }
-    if (ch[0].tie || it.turnTie) { const nt = document.createElement('p'); nt.className = 'note bw-tienote'; nt.textContent = 'Two of these fit the drawing about equally (marked): the outline and lines can\'t tell front from back here. Pick the one that matches the drawing.'; grid.append(nt); }
+    if (ch[0].tie || it.turnTie) { const nt = document.createElement('p'); nt.className = 'note bw-tienote'; nt.textContent = 'Two of these fit the drawing about equally (marked).'; grid.append(nt); }
     const now = drawnRotation(bk.bank, it), qNow = now && turnQuat(now);
     for (const o of ch) {
       const b = document.createElement('button'); b.type = 'button'; b.className = 'bw-cell' + (qNow && qNow.angleTo(turnQuat(o.R)) < 20 * Math.PI / 180 ? ' on' : '');
@@ -1909,13 +2015,14 @@ function bookletPicker(it, anchor, slot = null) {
   const ht = document.createElement('div'); ht.innerHTML = slot != null ? `<b>${slot ? 'Which part is joined onto it?' : 'Which is the first of the two parts?'}</b><small>Step ${it.stepLabel || it.step + 1}. The drawing shows two parts already joined.</small>` : `<b>Which part is this?</b><small>Step ${it.stepLabel || it.step + 1}. Each part is shown the way it would look in this drawing.</small>`;
   const close = document.createElement('button'); close.type = 'button'; close.className = 'icon-btn'; close.textContent = '×'; close.setAttribute('aria-label', 'Close');
   head.append(cv, ht, close); pop.append(head);
-  if (slot == null) { const opt = document.createElement('label'); opt.className = 'bw-opt'; opt.innerHTML = '<input type="checkbox" id="bw-autoturn"> Turn the part I pick to fit the drawing (its likeliest ways round, then fine-tuned)'; opt.querySelector('input').checked = bk.autoTurn !== false; opt.querySelector('input').addEventListener('change', e => { bk.autoTurn = e.target.checked; }); pop.append(opt); }
+  if (slot == null) { const opt = document.createElement('label'); opt.className = 'bw-opt'; opt.innerHTML = '<input type="checkbox" id="bw-autoturn"> Turn picks to fit the drawing'; opt.querySelector('input').checked = bk.autoTurn !== false; opt.querySelector('input').addEventListener('change', e => { bk.autoTurn = e.target.checked; }); pop.append(opt); }
   const grid = document.createElement('div'); grid.className = 'bw-grid';
   const choose = async key => {
     if (slot != null) { it.pair = it.pair || [null, null]; it.pair[slot] = key; pop.remove(); drawBooklet(); return; }      // one of a pair: the parts keep their own boxes too
-    it.part = key; it.chosen = true; it.unsure = false; if (key) for (const o of bk.items) if (o !== it && o.part === key && !o.chosen) o.part = null;
+    it.part = key; it.chosen = true; it.unsure = false; if (key) for (const o of bk.items) if (o !== it && !o.sprue === !it.sprue && o.part === key && !o.chosen) o.part = null;
     it.match = (it.matches || []).find(m => m.key === key) || null; it.glue3d = null; pop.remove();
     // the part you picked, turned to fit the drawing best (its likeliest ways round, the best one then settled by small steps)
+    if (it.sprue) { it.match = it.match || null; sprueChanged(); return; }        // a sprue's part: the booklet's numbers follow it
     if (key && bk.autoTurn !== false && bk.bank) { drawBooklet(); $('bw-status').textContent = `Turning ${bkName(key)} to fit the drawing…`; const r = await bestDrawnTurn(it, key); if (r) setTurn(it, r.R, { iou: r.score }); if (r?.tie) it.turnTie = Array.from(r.tie.elements); }
     drawBooklet(); };
   const scores = new Map((it.matches || []).map(m => [m.key, m]));
@@ -1956,7 +2063,7 @@ function setKind(it, k) {
   drawBooklet();
 }
 function stepNotes(page) {
-  const steps = [...new Set(bk.items.filter(it => it.page === page).map(it => it.step))].sort((a, b) => a - b), out = [];
+  const steps = [...new Set(bk.items.filter(it => it.page === page && !it.sprue).map(it => it.step))].sort((a, b) => a - b), out = [];
   const nm = it => (it.n ? '#' + it.txt : 'a part') + (it.part ? ` (${bkName(it.part)})` : '');
   for (const k of steps) {
     const its = bk.items.filter(it => it.step === k), parts = its.filter(it => !it.result && (it.n || it.part)), label = its.find(it => it.stepLabel)?.stepLabel || String(k + 1);
@@ -1973,10 +2080,10 @@ function stepNotes(page) {
   }
   return out;
 }
-function drawBooklet() {
+function drawBooklet(pageOnly = false) {
   const cv = $('bw-canvas'), wrap = cv.parentElement, pg = bk.pages[bk.page];
   $('bw-pages').textContent = bk.pages.length ? `${bk.page + 1} / ${bk.pages.length}` : '–';
-  $('bw-build').disabled = !bk.items.some(it => it.part) || bk.building;
+  $('bw-tear').disabled = !bk.pages.length; $('bw-build').disabled = !bk.items.some(it => it.part && !it.sprue) || bk.building; $('bw-layout').disabled = !bk.items.some(it => (it.part || it.pair?.some(Boolean)) && !it.sprue) || bk.building;
   $('bw-bench').hidden = !kit?.pdf || (bk.pages.length && bk.fileName === kit.pdfName);
   if (!pg) { cv.width = wrap.clientWidth || 600; cv.height = 300; const c = cv.getContext('2d'); c.fillStyle = '#1b2025'; c.fillRect(0, 0, cv.width, cv.height); c.fillStyle = '#8d969e'; c.font = '14px system-ui'; c.fillText('Open the instruction booklet (a PDF, or pictures of its pages).', 20, 40); $('bw-list').innerHTML = ''; return; }
   const scale = Math.min(1, (wrap.clientWidth - 4) / pg.w); cv.width = Math.round(pg.w * scale); cv.height = Math.round(pg.h * scale); bk.scale = scale;
@@ -1993,18 +2100,36 @@ function drawBooklet() {
     c.font = '11px system-ui'; c.fillStyle = '#d9a441'; c.fillText('joined first', b.x0 * scale + 4, b.y1 * scale - 5);
   }
   const items = bk.items.map((it, i) => ({ it, i })).filter(o => o.it.page === bk.page);
+  if (bk.info[bk.page]?.sprue) items.sort((a, b) => (a.it.n ?? 1e9) - (b.it.n ?? 1e9));      // a sprue's parts in number order
+  // the boxes: thin, with a short tag outside the box (step and number); the one selected or pointed at is lit up
+  // by its own outline (its mask tinted, the rest of the page dimmed) and gets its full label
+  const focus = items.find(o => o.i === bk.sel) || items.find(o => o.i === bk.hover);
+  if (focus) {
+    const it = focus.it, col = it.sprue ? SPRUE_COL : BK_COLORS[it.step % BK_COLORS.length];
+    c.fillStyle = 'rgba(10,12,14,.38)'; c.fillRect(0, 0, cv.width, cv.height);
+    c.drawImage(tmp, it.x0, it.y0, it.x1 - it.x0, it.y1 - it.y0, it.x0 * scale, it.y0 * scale, (it.x1 - it.x0) * scale, (it.y1 - it.y0) * scale);
+    if (it.mask) { const w = it.x1 - it.x0, h = it.y1 - it.y0;
+      if (!it._tint || it._tintCol !== col) { const o = document.createElement('canvas'); o.width = w; o.height = h; const oc = o.getContext('2d'), im = oc.createImageData(w, h), [r, g, b] = [1, 3, 5].map(k => parseInt(col.slice(k, k + 2), 16));
+        for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const k = y * w + x; if (!it.mask[k]) continue; const edge = !it.mask[k - 1] || !it.mask[k + 1] || !it.mask[k - w] || !it.mask[k + w]; im.data[4 * k] = r; im.data[4 * k + 1] = g; im.data[4 * k + 2] = b; im.data[4 * k + 3] = edge ? 255 : 60; }
+        oc.putImageData(im, 0, 0); it._tint = o; it._tintCol = col; }
+      c.drawImage(it._tint, it.x0 * scale, it.y0 * scale, w * scale, h * scale); }
+  }
   for (const { it, i } of items) {
-    const col = BK_COLORS[it.step % BK_COLORS.length], x = it.x0 * scale, y = it.y0 * scale, w = (it.x1 - it.x0) * scale, h = (it.y1 - it.y0) * scale;
-    c.globalAlpha = it.part || kindOf(it) === 'pair' ? 1 : 0.45; c.strokeStyle = col; c.lineWidth = i === bk.sel ? 3 : 1.5; c.setLineDash(it.part && !it.unsure ? [] : [5, 4]); c.strokeRect(x, y, w, h); c.setLineDash([]);
-    const k0 = kindOf(it), label = `${it.stepLabel || it.step + 1}${it.n ? ' · #' + it.txt : ''}${k0 === 'pair' ? ' · ' + (it.pair || []).map(u => u ? bkName(u) : '?').join(' + ') : k0 === 'result' ? ' · model so far' : it.part ? ' · ' + bkName(it.part) + (it.unsure ? ' ?' : '') : it.n ? ' · no part loaded?' : ' · –'}`; c.font = '12px system-ui'; const tw = c.measureText(label).width + 8;
-    c.fillStyle = col; c.fillRect(x, Math.max(0, y - 16), tw, 16); c.fillStyle = '#111'; c.fillText(label, x + 4, Math.max(12, y - 4)); c.globalAlpha = 1;
+    const col = it.sprue ? SPRUE_COL : BK_COLORS[it.step % BK_COLORS.length], x = it.x0 * scale, y = it.y0 * scale, w = (it.x1 - it.x0) * scale, h = (it.y1 - it.y0) * scale, on = focus && focus.i === i;
+    c.globalAlpha = on ? 1 : it.part || kindOf(it) === 'pair' ? 0.75 : 0.35; c.strokeStyle = col; c.lineWidth = on ? 2 : 1; c.setLineDash(it.part && !it.unsure ? [] : [5, 4]); if (!on || !it.mask) c.strokeRect(x, y, w, h); c.setLineDash([]);
+    const k0 = kindOf(it), full = it.sprue ? `#${it.txt || (it.nBook ? it.nBook + '?' : '?')}${it.part ? ' · ' + bkName(it.part) + (it.unsure ? ' ?' : '') : ' · –'}` : `${it.stepLabel || it.step + 1}${it.n ? ' · #' + it.txt : ''}${k0 === 'pair' ? ' · ' + (it.pair || []).map(u => u ? bkName(u) : '?').join(' + ') : k0 === 'result' ? ' · model so far' : it.part ? ' · ' + bkName(it.part) + (it.unsure ? ' ?' : '') : it.n ? ' · no part loaded?' : ' · –'}`;
+    const short = it.sprue ? `#${it.txt || '?'}` : `${it.stepLabel || it.step + 1}${it.n ? ' #' + it.txt : ''}`, label = on ? full : short;
+    c.font = `${on ? 12 : 10}px system-ui`; const tw = c.measureText(label).width + 6, th = on ? 16 : 13, ty = y - th - 1 >= 0 ? y - th - 1 : y + h + 1;
+    c.fillStyle = col; c.fillRect(x, ty, tw, th); c.fillStyle = '#111'; c.fillText(label, x + 3, ty + th - (on ? 4 : 3)); c.globalAlpha = 1;
   }
   { const sel = bk.items[bk.sel]; if (sel && sel.page === bk.page && sel.glue2d?.length) { c.fillStyle = 'rgba(255, 214, 0, 0.9)'; for (const [x, y] of sel.glue2d) c.fillRect(x * scale - 1, y * scale - 1, 2, 2); } }
   if (bk.drag) { c.strokeStyle = '#fff'; c.setLineDash([4, 3]); c.strokeRect(bk.drag.x0 * scale, bk.drag.y0 * scale, (bk.drag.x1 - bk.drag.x0) * scale, (bk.drag.y1 - bk.drag.y0) * scale); c.setLineDash([]); }
+  if (pageOnly) return;
   // the list beside it
   const list = $('bw-list'); list.innerHTML = '';
   if (!items.length) { list.innerHTML = '<p class="note">No part drawings found on this page. Drag a box round one to add it.</p>'; }
   for (const { it, i } of items) {
+    if (it.sprue) { const sr = sprueRow(it, i); sr.addEventListener('pointerenter', () => { bk.hover = i; drawBooklet(true); }); sr.addEventListener('pointerleave', () => { bk.hover = -1; drawBooklet(true); }); list.append(sr); continue; }
     const row = document.createElement('div'); row.className = 'bw-row' + (i === bk.sel ? ' sel' : '') + (it.unsure ? ' unsure' : '');
     if (it.unsure) row.title = 'A guess: no part fits this drawing clearly better than the others. Check it.';
     const dot = document.createElement('span'); dot.className = 'bw-dot'; dot.style.background = BK_COLORS[it.step % BK_COLORS.length]; dot.title = `Step ${it.step + 1}`;
@@ -2036,6 +2161,7 @@ function drawBooklet() {
     const x = document.createElement('button'); x.type = 'button'; x.className = 'icon-btn'; x.textContent = '×'; x.title = 'Not a drawing: forget this box';
     x.addEventListener('click', e => { e.stopPropagation(); bk.items.splice(i, 1); bk.sel = -1; drawBooklet(); });
     const sel = body;
+    row.addEventListener('pointerenter', () => { bk.hover = i; drawBooklet(true); }); row.addEventListener('pointerleave', () => { bk.hover = -1; drawBooklet(true); });
     row.append(dot, st, sel, x); row.addEventListener('click', e => { if (e.target === row || e.target === dot) { bk.sel = i; drawBooklet(); } });
     list.append(row);
   }
@@ -2043,9 +2169,34 @@ function drawBooklet() {
   const notes = $('bw-notes'); notes.innerHTML = '';
   for (const sn of stepNotes(bk.page)) { const li = document.createElement('li'); const b = document.createElement('b'); b.textContent = `Step ${sn.label}: `; li.append(b, sn.text); notes.append(li); }
   notes.hidden = !notes.children.length;
-  const n = bk.items.filter(it => it.part).length, steps = new Set(bk.items.filter(it => it.part).map(it => it.step)).size;
-  const unsure = bk.items.filter(it => it.part && it.unsure).length;
-  $('bw-status').textContent = bk.building ? $('bw-status').textContent : `${bk.items.length} drawings found, ${n} matched to parts (${unsure ? `${unsure} of them guesses, dashed: check those` : 'all clear matches'}), in ${steps} steps.`;
+  const bi = bk.items.filter(it => !it.sprue), n = bi.filter(it => it.part).length, steps = new Set(bi.filter(it => it.part).map(it => it.step)).size;
+  const unsure = bi.filter(it => it.part && it.unsure).length, hinted = bi.filter(it => it.part && it.part === it.sprueKey).length;
+  if (bk.info[bk.page]?.sprue) { const sp = bk.items.filter(it => it.sprue && it.page === bk.page); $('bw-status').textContent = `Sprue (${bk.info[bk.page].name}): ${sp.length} parts found, ${sp.filter(it => it.n != null).length} numbers read, ${sp.filter(it => it.part).length} matched to files (${sp.filter(it => it.twoViews).length} checked against the booklet's drawing too).`; return; }
+  $('bw-status').textContent = bk.building ? $('bw-status').textContent : `${bi.length} drawings found${hinted ? ` (${hinted} parts known from the sprue)` : ''}, ${n} matched to parts (${unsure ? `${unsure} of them guesses, dashed: check those` : 'all clear matches'}), in ${steps} steps.`;
+}
+const SPRUE_COL = '#7fc8ff';
+/** A part found on a sprue: its number (type it if it wasn't read), and the file it is. */
+function sprueRow(it, i) {
+  const row = document.createElement('div'); row.className = 'bw-row sprue' + (i === bk.sel ? ' sel' : '') + (it.unsure ? ' unsure' : '');
+  const dot = document.createElement('span'); dot.className = 'bw-dot'; dot.style.background = SPRUE_COL; dot.title = 'A part on the sprue';
+  const num = document.createElement('input'); num.type = 'text'; num.className = 'num bw-step'; num.value = it.txt || ''; num.placeholder = it.nBook ? it.nBook + '?' : '#';
+  num.title = it.n != null ? (it.chosenN ? 'The number you typed' : 'The number read off the sprue beside this part: correct it if it\'s wrong') : `No number read beside this part: type the one moulded on the sprue${it.nBook ? ` (the booklet's #${it.nBook} looks like the same part)` : ''}`;
+  num.addEventListener('click', e => e.stopPropagation());
+  num.addEventListener('change', async () => { const v = parseInt(num.value, 10); it.n = Number.isFinite(v) && v > 0 ? v : null; it.txt = it.n ? String(it.n) : ''; it.chosenN = true; await sprueRefresh(); });
+  const body = document.createElement('div'); body.className = 'bw-body';
+  const b = document.createElement('button'); b.type = 'button'; b.className = 'bw-pick'; b.title = 'Which file this sprue part is: click to pick another';
+  const img = document.createElement('img'); img.alt = ''; img.src = it.part ? partThumb(it.part, it.match) : ''; if (!it.part) img.classList.add('none');
+  const nm = document.createElement('span'); nm.className = 'bw-name';
+  nm.innerHTML = it.part ? `<b></b><small>${it.chosen ? 'your pick' : it.unsure ? 'a guess: check it' : `${Math.round((it.match?.iou || 0) * 100)}% fit`}${it.twoViews ? ' · fits the booklet\'s drawing too' : ''}</small>` : '<b>Pick the file</b><small>no clear match</small>';
+  if (it.part) nm.querySelector('b').textContent = bkName(it.part);
+  b.append(img, nm); b.addEventListener('click', e => { e.stopPropagation(); bk.sel = i; bookletPicker(it, b); });
+  body.append(b);
+  if (it.part) { const tb = document.createElement('button'); tb.type = 'button'; tb.className = 'btn bw-turn'; tb.textContent = 'Which way round…'; tb.title = 'Check, change or fit the way round the part lies on the sprue';
+    tb.addEventListener('click', e => { e.stopPropagation(); bk.sel = i; bookletTurner(it, tb); }); body.append(tb); }
+  const x = document.createElement('button'); x.type = 'button'; x.className = 'icon-btn'; x.textContent = '×'; x.title = 'Not a part (a tab, a bit of runner): forget this box';
+  x.addEventListener('click', async e => { e.stopPropagation(); bk.items.splice(bk.items.indexOf(it), 1); bk.sel = -1; await sprueChanged(); });
+  row.append(dot, num, body, x); row.addEventListener('click', e => { if (e.target === row || e.target === dot) { bk.sel = i; drawBooklet(); } });
+  return row;
 }
 /** The colour panel: the thresholds, what they find, and confirming them. */
 function syncColours() {
@@ -2087,20 +2238,212 @@ function bindColours() {
 function bookletMouse() {
   const cv = $('bw-canvas'), at = e => { const r = cv.getBoundingClientRect(); return [(e.clientX - r.left) / bk.scale, (e.clientY - r.top) / bk.scale]; };
   cv.addEventListener('pointerdown', e => { if (!bk.pages.length) return; if (bk.pickColour) { pickColourAt(...at(e)); return; } const [x, y] = at(e); bk.drag = { sx: x, sy: y, x0: x, y0: y, x1: x, y1: y }; cv.setPointerCapture(e.pointerId); });
-  cv.addEventListener('pointermove', e => { if (!bk.drag) return; const [x, y] = at(e); Object.assign(bk.drag, { x0: Math.min(bk.drag.sx, x), y0: Math.min(bk.drag.sy, y), x1: Math.max(bk.drag.sx, x), y1: Math.max(bk.drag.sy, y) }); drawBooklet(); });
+  cv.addEventListener('pointermove', e => { if (!bk.drag) { const [x, y] = at(e), i = bk.items.findIndex(it => it.page === bk.page && x >= it.x0 && x <= it.x1 && y >= it.y0 && y <= it.y1); if (i !== (bk.hover ?? -1)) { bk.hover = i; drawBooklet(true); } return; } const [x, y] = at(e); Object.assign(bk.drag, { x0: Math.min(bk.drag.sx, x), y0: Math.min(bk.drag.sy, y), x1: Math.max(bk.drag.sx, x), y1: Math.max(bk.drag.sy, y) }); drawBooklet(); });
+  cv.addEventListener('pointerleave', () => { if (bk.hover >= 0) { bk.hover = -1; drawBooklet(true); } });
   cv.addEventListener('pointerup', async e => {
     const d = bk.drag; bk.drag = null; if (!d) return;
     if (d.x1 - d.x0 < 12 || d.y1 - d.y0 < 12) {           // a click: pick the box under it
       const i = bk.items.findIndex(it => it.page === bk.page && d.sx >= it.x0 && d.sx <= it.x1 && d.sy >= it.y0 && d.sy <= it.y1); bk.sel = i; drawBooklet(); return;
     }
-    const cut = Booklet.cutBox(bk.pages[bk.page], d.x0, d.y0, d.x1, d.y1); if (!cut) { drawBooklet(); return; }
+    await boxDrawing(d);
+  });
+}
+/** A box drawn round a drawing on the current page (d: x0, y0, x1, y1 in page pixels): a new part drawing, matched. Returns it. */
+async function boxDrawing(d) {
+    const cut = Booklet.cutBox(bk.pages[bk.page], d.x0, d.y0, d.x1, d.y1); if (!cut) { drawBooklet(); return null; }
+    if (bk.info[bk.page]?.sprue) {                          // a part on a sprue the finder missed: the nearest number read goes with it
+      const inf = bk.info[bk.page], cx = (cut.x0 + cut.x1) / 2, cy = (cut.y0 + cut.y1) / 2, nb = (inf.nums || []).map(q => [q, Math.hypot((q.x0 + q.x1) / 2 - cx, (q.y0 + q.y1) / 2 - cy)]).sort((a, b) => a[1] - b[1])[0];
+      const taken = nb && bk.items.some(o => o.sprue && o.page === bk.page && o.n === nb[0].n && overlapBox(o, cut) < 0.6);
+      Object.assign(cut, { page: bk.page, sp: bk.page - bookPageCount(), sprue: true, step: -1, model: -1, n: nb && !taken && nb[1] < 6 * (inf.runner || 10) + Math.max(cut.x1 - cut.x0, cut.y1 - cut.y0) / 2 ? nb[0].n : null });
+      cut.txt = cut.n ? String(cut.n) : '';
+      bk.items = bk.items.filter(it => !(it.page === bk.page && overlapBox(it, cut) > 0.6)); bk.items.push(cut); bk.sel = bk.items.length - 1;
+      await sprueRefresh(); return cut;
+    }
     const bank = await silhouetteBank(); cut.page = bk.page; { bk.maps[bk.page] ||= Booklet.colourMaps(bk.pages[bk.page], bk.colours); colourItem(cut, bk.maps[bk.page]); }
     { const sh = Booklet.drawingShape(bk.pages[bk.page], cut); cut.rpx = sh?.radius || 0; cut.sh = sh && { cx: sh.cx, cy: sh.cy, r: sh.radius, m: sh.margin }; cut.matches = sh ? Booklet.matchShape(bank, sh).map(m => ({ ...m, iou: m.sim })) : []; }
     // its step: the panel it's in, as for the found ones
     const inf = bk.info[bk.page], same = bk.items.filter(it => it.page === bk.page), first = Math.min(...same.map(it => it.step), Infinity);
     const st = Booklet.stepsOf(bk.pages[bk.page], [...same, cut], inf.seps, Number.isFinite(first) ? first : 0); cut.step = st.steps[st.steps.length - 1]; cut.model = same[0]?.model ?? 0; { const o = inf.marks?.length ? Booklet.stepOfMarkers(inf.marks, cut) : null, mate = o && bk.items.find(it => it.stepLabel === o.label && it.page === bk.page); if (mate) { cut.step = mate.step; cut.stepLabel = o.label; cut.model = mate.model; } } { const cx = (cut.x0 + cut.x1) / 2, cy = (cut.y0 + cut.y1) / 2; cut.bub = (inf.bubbles || []).map((b, i) => [b, i]).filter(([b]) => cx > b.x0 && cx < b.x1 && cy > b.y0 && cy < b.y1).map(([, i]) => `${bk.page}:${i}`); }
     bk.items = bk.items.filter(it => !(it.page === bk.page && overlapBox(it, cut) > 0.6)); bk.items.push(cut); { const m = cut.matches[0]; if (m && m.iou >= 0.5) { for (const o of bk.items) if (o !== cut && o.part === m.key && !o.chosen) o.part = null; cut.part = m.key; cut.match = m; cut.chosen = true; } } bk.sel = bk.items.length - 1; drawBooklet();
+    return cut;
+}
+/* ------------------------------------------------------------------------------------- the manual on the table -- */
+// The booklet torn apart and laid out page by page on the table, at its print size. The boxes round its drawings
+// show on the pages; click a box, then the part it shows, and the part is put on that page, on its drawing, turned
+// the way it's drawn. Drag on a page to box a drawing that was missed; Delete forgets a box; Esc lets go.
+const MT_MMPP = 25.4 / 144;                       // the pages are read at 144 dpi: this puts them back at print size
+const mt = { on: false, pages: [], sel: -1, drag: null, partDown: null, boxes: null, fx: new THREE.Group() }; scene.add(mt.fx);
+function mtClear() {
+  while (mtFx.children.length) { const o = mtFx.children.pop(); o.traverse(c => { c.geometry?.dispose(); c.material?.map?.dispose(); c.material?.dispose(); }); }
+  mt.pages = []; mt.sel = -1; mt.boxes = null; mtLight([]);
+}
+function mtLay() {
+  if (!bk.pages.length) { toast('Open the booklet first.', 'bad'); return; }
+  mtClear();
+  const n = bk.pages.length, perRow = Math.min(4, n), gap = 10, sb = sceneBox();
+  const W = Math.max(...bk.pages.map(pg => pg.w)) * MT_MMPP, H = Math.max(...bk.pages.map(pg => pg.h)) * MT_MMPP;
+  const x0 = sb.isEmpty() ? -(perRow * (W + gap)) / 2 : sb.max.x + 25, y0 = sb.isEmpty() ? (Math.ceil(n / perRow) * (H + gap)) / 2 : Math.max(sb.max.y, sb.min.y + H);   // beside the parts
+  bk.pages.forEach((pg, p) => {
+    const w = pg.w * MT_MMPP, h = pg.h * MT_MMPP, x = x0 + (p % perRow) * (W + gap), y = y0 - Math.floor(p / perRow) * (H + gap);
+    const cv = document.createElement('canvas'); cv.width = pg.w; cv.height = pg.h; cv.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(pg.data), pg.w, pg.h), 0, 0);
+    const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = 8;
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ map: tex }));
+    m.position.set(x + w / 2, y - h / 2, 0.02); m.userData.mtPage = p; mtFx.add(m);
+    mt.pages.push({ p, x0: x, y1: y, w, h, mesh: m });
   });
+  mt.on = true; $('mt-bar').hidden = false; $('dlg-build').hidden = true; mtBoxes(); mtStatus();
+  fitMat(true); frame(benchBox()); try { navCube.goTo(V(0, 0, 1)); } catch (e) {}
+  toast('The booklet is on the table, page by page. Click a box, then the part it shows.', 'ok');
+}
+function mtPutAway() { mtClear(); mt.on = false; $('mt-bar').hidden = true; fitMat(true); }
+const mtPage = p => mt.pages.find(q => q.p === p);
+const mtWorld = (pg, x, y) => V(pg.x0 + x * MT_MMPP, pg.y1 - y * MT_MMPP, 0.06);
+/** The boxes on the pages: each drawing's box in its step's colour, the one picked filled, a dot on those given a part. */
+function mtBoxes() {
+  if (mt.boxes) { mtFx.remove(mt.boxes); mt.boxes.traverse(c => { c.geometry?.dispose(); c.material?.dispose(); }); }
+  const g = new THREE.Group(); mt.boxes = g; mtFx.add(g);
+  const pos = [], col = [], c = new THREE.Color();
+  bk.items.forEach((it, i) => {
+    const pg = mtPage(it.page); if (!pg) return;
+    c.set(it.sprue ? SPRUE_COL : BK_COLORS[Math.max(0, it.step) % BK_COLORS.length]);
+    const a = mtWorld(pg, it.x0, it.y0), b = mtWorld(pg, it.x1, it.y1), z = 0.3, corners = [[a.x, a.y], [b.x, a.y], [b.x, b.y], [a.x, b.y]];
+    for (let k = 0; k < 4; k++) { const p0 = corners[k], p1 = corners[(k + 1) % 4]; pos.push(p0[0], p0[1], z, p1[0], p1[1], z); col.push(c.r, c.g, c.b, c.r, c.g, c.b); }
+    if (i === mt.sel) {
+      const f = new THREE.Mesh(new THREE.PlaneGeometry(b.x - a.x, a.y - b.y), new THREE.MeshBasicMaterial({ color: c, transparent: true, opacity: 0.22, depthWrite: false }));
+      f.position.set((a.x + b.x) / 2, (a.y + b.y) / 2, 0.25); f.raycast = () => {}; g.add(f);
+    }
+    if (it.part || it.pair?.some(Boolean)) { const d = new THREE.Mesh(new THREE.CircleGeometry(1.4, 16), new THREE.MeshBasicMaterial({ color: c })); d.position.set(a.x + 2.2, a.y - 2.2, 0.32); d.raycast = () => {}; g.add(d); }
+  });
+  const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+  const ls = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ vertexColors: true })); ls.raycast = () => {}; g.add(ls);
+  if (mt.drag?.moved) {                                                    // the box being drawn
+    const pg = mtPage(mt.drag.p), a = mtWorld(pg, Math.min(mt.drag.x0, mt.drag.x1), Math.min(mt.drag.y0, mt.drag.y1)), b = mtWorld(pg, Math.max(mt.drag.x0, mt.drag.x1), Math.max(mt.drag.y0, mt.drag.y1));
+    const r = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints([V(a.x, a.y, 0.35), V(b.x, a.y, 0.35), V(b.x, b.y, 0.35), V(a.x, b.y, 0.35)]), new THREE.LineBasicMaterial({ color: '#ffffff' })); r.raycast = () => {}; g.add(r);
+  }
+}
+/** The best few parts for the picked box, lit up on the table so they're easy to find. */
+function mtLight(ms) {
+  while (mt.fx.children.length) { const o = mt.fx.children.pop(); o.material?.dispose(); }
+  ms.forEach((m, k) => { if (!m) return; m.updateMatrixWorld(true);
+    const o = new THREE.Mesh(m.geometry, new THREE.MeshBasicMaterial({ color: k ? '#d9a441' : '#5fd08f', transparent: true, opacity: k ? 0.3 : 0.5, depthTest: false, depthWrite: false }));
+    o.matrixAutoUpdate = false; o.matrix.copy(m.matrixWorld); o.renderOrder = 10; o.raycast = () => {}; mt.fx.add(o); });
+}
+function mtStatus() {
+  const it = bk.items[mt.sel], el = $('mt-text'); if (!el) return;
+  if (!it) { const n = bk.items.filter(i => !i.result && (i.part || i.n)).length, done = bk.items.filter(i => i.part).length; el.textContent = `Click a box, then its part (${done}/${n} done). Drag to add a box.`; mtLight([]); return; }
+  const top = (it.matches || []).filter(m => partById(m.key)).slice(0, 3);
+  el.textContent = `${it.sprue ? 'Sprue' : 'Step ' + (it.stepLabel || it.step + 1)}${it.n ? ' #' + it.txt : ''}: click its part${top.length ? ` (best: ${bkName(top[0].key)})` : ''} · Del: not a part · Esc: cancel`;
+  mtLight(top.map(m => partById(m.key)));
+}
+function mtSelect(i) { mt.sel = i; mtBoxes(); mtStatus(); }
+/** Give the picked box this part, and put the part on the page, on its drawing, turned as drawn. */
+async function mtAssign(m) {
+  const it = bk.items[mt.sel]; if (!it || !m) return;
+  const root = rootOf(m), key = m.uuid; pushUndo();
+  it.part = key; it.chosen = true; it.unsure = false; it.kind = it.kind === 'pair' || it.kind === 'result' || it.kind === 'none' ? 'part' : it.kind; it.result = false; it.pair = null;
+  for (const o of bk.items) if (o !== it && !o.sprue === !it.sprue && o.part === key && !o.chosen) o.part = null;
+  it.match = (it.matches || []).find(q => q.key === key) || null; it.glue3d = null;
+  const R = it.match && bk.bank ? drawnRotation(bk.bank, it) : null;
+  if (R && root === m) { m.updateMatrixWorld(true); const W = new THREE.Matrix4().extractRotation(m.matrixWorld), c = exactBox(m).getCenter(V()); applyWorld(m, Tr(c).multiply(R.clone().multiply(W.clone().transpose()).setPosition(0, 0, 0)).multiply(Tr(c.clone().negate()))); }
+  const pg = mtPage(it.page), at = mtWorld(pg, (it.x0 + it.x1) / 2, (it.y0 + it.y1) / 2), ps = subtreeParts(root), b = sceneBox(ps), c = b.getCenter(V());
+  applyWorld(root, Tr(V(at.x - c.x, at.y - c.y, 0.4 - b.min.z)));
+  afterHierarchyChange(); markDirty();
+  if (it.sprue) await sprueChanged(false);
+  toast(`${it.n ? '#' + it.txt : 'That drawing'} is ${m.name}: put on its page.`, 'ok');
+  mtSelect(-1); select(m);
+}
+function mtHits(e) {
+  const rc = bgRay(e), page = rc.intersectObjects(mt.pages.map(q => q.mesh), false)[0], part = rc.intersectObjects(liveParts().filter(p => p.visible && isVisibleChain(p)), false)[0];
+  return { page: page && (!part || page.distance < part.distance - 0.05) ? page : null, part: part && (!page || part.distance <= page.distance + 0.05) ? part : null };
+}
+function mtPx(pg, point) { return [(point.x - pg.x0) / MT_MMPP, (pg.y1 - point.y) / MT_MMPP]; }
+renderer.domElement.addEventListener('pointerdown', e => {
+  if (!mt.on || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || !['select', 'move', 'rotate'].includes(tool) || placingSpot() || tc.axis !== null) return;
+  const h = mtHits(e);
+  if (h.part) { if (mt.sel >= 0) mt.partDown = { m: h.part.object, x: e.clientX, y: e.clientY }; return; }
+  if (!h.page) return;
+  e.stopImmediatePropagation(); orbit.enabled = false; renderer.domElement.setPointerCapture(e.pointerId);
+  const pg = mtPage(h.page.object.userData.mtPage), [x, y] = mtPx(pg, h.page.point);
+  mt.drag = { p: pg.p, x0: x, y0: y, x1: x, y1: y, cx: e.clientX, cy: e.clientY, moved: false };
+}, { capture: true });
+renderer.domElement.addEventListener('pointermove', e => {
+  if (!mt.drag) return; const d = mt.drag;
+  if (!d.moved && Math.hypot(e.clientX - d.cx, e.clientY - d.cy) < 5) return; d.moved = true;
+  const pg = mtPage(d.p), pt = bgMatPoint(e); if (!pt) return; [d.x1, d.y1] = mtPx(pg, pt);
+  d.x1 = Math.max(0, Math.min(bk.pages[d.p].w, d.x1)); d.y1 = Math.max(0, Math.min(bk.pages[d.p].h, d.y1)); mtBoxes();
+}, { capture: true });
+renderer.domElement.addEventListener('pointerup', async e => {
+  if (mt.partDown) { const pd = mt.partDown; mt.partDown = null; if (Math.hypot(e.clientX - pd.x, e.clientY - pd.y) < 5 && mt.sel >= 0) { await mtAssign(pd.m); } return; }
+  if (!mt.drag) return;
+  e.stopImmediatePropagation(); down = null; orbit.enabled = true;
+  const d = mt.drag; mt.drag = null;
+  if (!d.moved) { const i = bk.items.findIndex(it => it.page === d.p && d.x0 >= it.x0 && d.x0 <= it.x1 && d.y0 >= it.y0 && d.y0 <= it.y1); mtSelect(i === mt.sel ? -1 : i); return; }
+  const r = { x0: Math.min(d.x0, d.x1), y0: Math.min(d.y0, d.y1), x1: Math.max(d.x0, d.x1), y1: Math.max(d.y0, d.y1) };
+  if (r.x1 - r.x0 < 12 || r.y1 - r.y0 < 12) { mtBoxes(); return; }
+  const keep = bk.page; bk.page = d.p; $('mt-text').textContent = 'Matching the drawing to the parts…';
+  const cut = await boxDrawing(r); bk.page = keep;
+  mtSelect(cut ? bk.items.indexOf(cut) : -1);
+}, { capture: true });
+window.addEventListener('keydown', e => {
+  if (!mt.on || mt.sel < 0 || /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName || '')) return;
+  if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); mtSelect(-1); }
+  else if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); e.stopImmediatePropagation(); bk.items.splice(mt.sel, 1); mtSelect(-1); toast('Forgot that box.'); }
+}, { capture: true });
+/**
+ * Organize by the instructions: the parts laid out on the bench in the booklet's order, a group for each step (its
+ * parts joined first, in a bubble, before the rest; then by part number), each part turned the way the booklet
+ * draws it as seen from above, and the parts the booklet doesn't use in a group of their own at the end.
+ */
+async function layoutBySteps() {
+  const its = bk.items.filter(it => !it.sprue && !it.result && it.step >= 0 && (it.part || (it.kind === 'pair' && it.pair?.some(Boolean))));
+  if (!its.length) { toast('No drawing is matched to a part yet.', 'bad'); return; }
+  const asDrawn = $('bw-asdrawn').checked, bank = asDrawn ? await silhouetteBank() : null;
+  const multi = new Set(its.map(it => it.model)).size > 1;
+  const steps = [...new Set(its.map(it => it.step))].sort((a, b) => a - b), used = new Set(), groups = [];
+  for (const k of steps) {
+    const mine = its.filter(it => it.step === k).sort((a, b) => (b.bub?.length ? 1 : 0) - (a.bub?.length ? 1 : 0) || (a.n || 1e9) - (b.n || 1e9));
+    const label = mine.find(it => it.stepLabel)?.stepLabel || String(k + 1), rows = [];
+    for (const it of mine) for (const u of it.kind === 'pair' ? it.pair.filter(Boolean) : [it.part]) {
+      const m = partById(u); if (!m) continue; const r = rootOf(m); if (used.has(r)) continue; used.add(r); rows.push({ m: r, it: it.kind === 'pair' ? null : it });
+    }
+    if (rows.length) groups.push({ label: (multi ? `Model ${mine[0].model + 1} · ` : '') + `Step ${label}`, rows });
+  }
+  const rest = [...new Set(liveParts().filter(m => isVisibleChain(m) && !m.userData.part.grower).map(rootOf))].filter(r => !used.has(r));
+  if (rest.length) groups.push({ label: 'Not in the instructions', rows: rest.map(m => ({ m, it: null })) });
+  pushUndo(); lastOp = null; scene.updateMatrixWorld(true);
+  const all = groups.flatMap(g => g.rows.map(r => r.m)), mine = new Set(all.flatMap(subtreeParts).map(m => m.uuid));
+  bgroups = bgroups.filter(g => !g.members.some(u => mine.has(u))); bgActive = null;
+  // each part turned as drawn: the drawing's view is the view from above (its right along X, its up along Y)
+  let turned = 0;
+  for (const g of groups) for (const r of g.rows) {
+    if (asDrawn && r.it && r.it.part === r.m.uuid) { const R = drawnRotation(bank, r.it);
+      if (R) { r.m.updateMatrixWorld(true); const W = new THREE.Matrix4().extractRotation(r.m.matrixWorld), D = R.clone().multiply(W.clone().transpose()), c = worldBox(r.m).getCenter(V());
+        applyWorld(r.m, Tr(c).multiply(D).multiply(Tr(c.clone().negate()))); turned++; } }
+    const b = sceneBox(subtreeParts(r.m)); applyWorld(r.m, Tr(V(0, 0, -b.min.z)));
+  }
+  // the groups in reading order, a few to a row; each group's parts in a row (wrapped when long)
+  const sizes = all.map(m => sceneBox(subtreeParts(m)).getSize(V())), med = sizes.map(s => Math.max(s.x, s.y)).sort((a, b) => a - b)[sizes.length >> 1] || 20;
+  const gap = Math.max(3, med * 0.15), wrapW = Math.max(60, med * 4), tagH = BG_TAG_H + 1.5, pad = 3, perRow = Math.max(1, Math.ceil(Math.sqrt(groups.length * 1.4)));
+  let gx = 0, gy = 0, rowH = 0, inRow = 0; const made = [];
+  groups.forEach((g, gi) => {
+    let x = 0, y = 0, lineH = 0;
+    for (const r of g.rows) { const ps = subtreeParts(r.m), b = sceneBox(ps), s = b.getSize(V());
+      if (x > 0 && x + s.x > wrapW) { x = 0; y -= lineH + gap; lineH = 0; }
+      applyWorld(r.m, Tr(V(x - b.min.x, y - b.max.y, 0))); x += s.x + gap; lineH = Math.max(lineH, s.y); }
+    const ms = g.rows.flatMap(r => subtreeParts(r.m)), b = sceneBox(ms), tw = orgTagWidth(g.label) * BG_TAG_H / 8;
+    if (inRow >= perRow) { gx = 0; gy -= rowH + 12; rowH = 0; inRow = 0; }
+    shiftAll(g.rows.map(r => r.m), V(gx + pad - b.min.x, gy - tagH - pad - b.max.y, 0));
+    const area = bgBoxOf(ms, pad); area.max.x = Math.max(area.max.x, area.min.x + tw);
+    made.push(bgNew(g.label, area, ms, { kind: 'steps', color: g.label === 'Not in the instructions' ? '#8d969e' : ZONE_COLORS[gi % ZONE_COLORS.length] }));
+    gx = area.max.x + 12; rowH = Math.max(rowH, area.max.y - area.min.y + tagH); inRow++;
+  });
+  const c = sceneBox(all.flatMap(subtreeParts)).getCenter(V()); shiftAll(all, V(-c.x, -c.y, 0));
+  for (const g of made) { g.x0 -= c.x; g.x1 -= c.x; g.y0 -= c.y; g.y1 -= c.y; }
+  bgView.boxes = true; bgView.names = true;
+  afterHierarchyChange(); fitMat(true); markDirty(); bgDraw(); renderGroups();
+  $('dlg-build').hidden = true; showDockTab('tab-groups'); frame(sceneBox()); try { navCube.goTo(V(0, 0, 1)); } catch (e) {}
+  const n = groups.length - (rest.length ? 1 : 0);
+  toast(`Laid out in ${n} step${n === 1 ? '' : 's'}${turned ? `, ${turned} part${turned === 1 ? '' : 's'} turned the way the booklet draws ${turned === 1 ? 'it' : 'them'} (seen from above)` : ''}${rest.length ? `; ${rest.length} part${rest.length === 1 ? '' : 's'} the booklet doesn't use at the end` : ''}.`, 'ok');
 }
 /**
  * Put it together: step by step, each step's parts join the model built so far (a new model starts under each title
@@ -2113,6 +2456,7 @@ async function buildWholeThing() {
   if (!bk.coloursOk) { openColours(true); return; }                 // the booklet's colours first: they steer the joins
   const bank = await silhouetteBank(), steps = new Map();
   for (const it of bk.items) {
+    if (it.sprue) continue;
     const ps = it.kind === 'pair' ? (it.pair || []).filter(u => u && partById(u)) : it.part && partById(it.part) ? [it.part] : [];
     if (!ps.length) continue; const k = it.step; if (!steps.has(k)) steps.set(k, []);
     if (it.kind === 'pair') { for (const u of ps) steps.get(k).push({ ...it, part: u, pairOf: it, kind: 'part' }); } else steps.get(k).push(it); }
@@ -2414,10 +2758,14 @@ function bindBuildWhole() {
   $('menu-buildall').addEventListener('click', () => { openDialog('dlg-build'); requestAnimationFrame(drawBooklet); });
   $('bw-open').addEventListener('click', () => $('bw-file').click());
   $('bw-file').addEventListener('change', e => { const f = [...e.target.files]; e.target.value = ''; openBooklet(f); });
+  $('bw-sprue').addEventListener('click', async () => { if (kit?.sprues?.length && !bk.spruePages.length) { await kitSprues(); return; } $('bw-sfile').click(); });
+  $('bw-sfile').addEventListener('change', e => { const f = [...e.target.files]; e.target.value = ''; openSprues(f); });
   $('bw-reread').addEventListener('click', async () => { if (!bk.pages.length) return; loading.show('Matching the drawings'); try { bk.items.forEach(it => { if (!it.chosen) it.matches = null; }); bk.bank = null; await readBooklet((f, t) => loading.set(f, t)); } finally { loading.hide(); } drawBooklet(); });
   $('bw-prev').addEventListener('click', () => { if (bk.page > 0) { bk.page--; bk.sel = -1; drawBooklet(); } });
   $('bw-next').addEventListener('click', () => { if (bk.page < bk.pages.length - 1) { bk.page++; bk.sel = -1; drawBooklet(); } });
   $('bw-build').addEventListener('click', buildWholeThing);
+  $('bw-layout').addEventListener('click', layoutBySteps);
+  $('bw-tear').addEventListener('click', mtLay); $('mt-away').addEventListener('click', mtPutAway); $('mt-dialog').addEventListener('click', () => { openDialog('dlg-build'); drawBooklet(); });
   $('bw-bench').addEventListener('click', bookletFromBench);
   bindStepCard();
   $('bw-stop').addEventListener('click', () => { bk.stop = true; luckyStop?.(); });
@@ -2507,7 +2855,7 @@ async function bookletFromBench() {
   const a = kit?.pdf && assets.get(kit.pdf); if (!a) { toast('There are no instructions on the bench.', 'bad'); return; }
   openDialog('dlg-build'); requestAnimationFrame(drawBooklet);
   if (!bk.pages.length || bk.fileName !== kit.pdfName) await openBooklet([new File([a.data.slice(0)], kit.pdfName || 'Instructions.pdf', { type: 'application/pdf' })]);
-  drawBooklet();
+  await kitSprues(); drawBooklet();
 }
 /** Turn the booklet lying on the bench to page n (1-based), when it's the booklet being built from. */
 function benchPage(n) {
@@ -2651,7 +2999,7 @@ function syncMarr() {
 }
 function openMarr(mode = 'mirror') {
   const roots = selection.length ? selectionRoots() : selected ? [selected] : [];
-  if (!roots.length) { toast('Select the parts to mirror or copy first (Ctrl-click for several).', 'bad'); return; }
+  if (!roots.length) { toast('Select the parts to mirror or copy first (Ctrl+click for several).', 'bad'); return; }
   if (!$('orient').hidden) closeOrient(); closeAutorig(false); lastOp = null; $('adjust').hidden = true; showFit();
   marr.roots = roots; marr.picked = null; marr.picking = false; $('ma-pick').setAttribute('aria-pressed', 'false');
   marr.mode = mode === 'array' ? 'linear' : mode;
@@ -2794,6 +3142,7 @@ function bindOrient() {
 }
 
 let lastAttach = 'joint', lastCentre = 'auto', lastFrame = 'world', lastPivot = 'parent', lastSeat = true;
+let lastSink = (() => { try { return Math.max(0, +localStorage.getItem('kb-sink') || 0); } catch (e) { return 0; } })();
 const keepPick = q => ({ point: q.point.clone(), normal: q.normal.clone(), candidates: q.candidates, ringInfo: q.ringInfo, ringNear: q.ringNear, radius: q.radius, kind: q.kind, region: q.region });
 /** Can this snap close a loop instead of re-attaching? The moving part already hangs off something else. */
 function canLoop(child, fixed) { const par = parentPart(child); return !!par && par !== fixed && fixed !== child && !isDescendant(fixed, child); }
@@ -2866,11 +3215,18 @@ function runOp(op) {
   op.baseAxis = axis.clone().normalize();
   if ((op.p.attach === 'rail' || op.p.attach === 'link') && canLoop(op.child, op.fixed)) return runLinkOp(op, rop, r);
   if (op.p.attach === 'rail' || op.p.attach === 'link') op.p.attach = 'joint';
-  const T = Tr(offsetWorld(op)).multiply(r.T);
-  const childPt = childPoint(rop).applyMatrix4(T);
+  let T = Tr(offsetWorld(op)).multiply(r.T);
+  const cp0 = childPoint(rop);
+  applyWorld(op.child, T);
+  // resin: pushed on into the other part, so no slit is left between them
+  op.p.sink ??= lastSink; op.sinkGap = null;
+  if (op.p.sink > 0) {
+    const s = sinkPush(op.child, op.fixed, op.p.sink, axis);
+    if (s) { const S = Tr(s.v); applyWorld(op.child, S); T = S.multiply(T); op.sinkGap = s.gap; }
+  }
+  const childPt = cp0.applyMatrix4(T);
   const joint = op.p.pivot === 'child' ? childPt : r.joint.clone();
   op.result = { ...r, T, joint, parentPoint: r.joint.clone(), childPoint: childPt };
-  applyWorld(op.child, T);
   op.jointAxis = op.baseAxis.clone();
   const warn = attach(op.child, op.fixed, op.p.attach, joint, axis);
   if (warn) toast(warn, 'bad');
@@ -3365,6 +3721,8 @@ function showAdjust() {
   }
   $('adj-gap-label').textContent = op.mode === 'MID' ? 'Offset across the gap (mm)' : op.mode === 'MATCH' ? 'Gap between the surfaces (mm)' : 'Gap between faces (mm)';
   $('adj-flip-label').textContent = op.mode === 'MID' ? 'Swap sides' : 'Face the same way';
+  $('adj-resin-f').hidden = op.p.attach === 'rail' || op.p.attach === 'link';
+  if (document.activeElement !== $('adj-sink')) $('adj-sink').value = op.p.sink ?? lastSink; $('adj-fillmax').value = $('exp-gap').value;
   $('adj-spin').value = $('adj-spin-n').value = op.p.spin;
   $('adj-gap').value = op.p.gap; $('adj-flip').checked = op.p.flip; $('adj-across').checked = op.p.across;
   document.querySelectorAll('#adj-parent button, #adj-loop button').forEach(b => b.setAttribute('aria-pressed', b.dataset.v === op.p.attach ? 'true' : 'false'));
@@ -3403,6 +3761,11 @@ function bindAdjust() {
   $('adj-spin').addEventListener('input', () => { $('adj-spin-n').value = $('adj-spin').value; upd(); });
   $('adj-spin-n').addEventListener('change', () => { $('adj-spin').value = $('adj-spin-n').value; upd(); });
   ['adj-gap', 'adj-across'].forEach(id => $(id).addEventListener('input', upd));
+  $('adj-sink').addEventListener('change', () => { if (!lastOp) return; const v = Math.min(3, Math.max(0, +$('adj-sink').value || 0));
+    lastOp.p.sink = lastSink = v; try { localStorage.setItem('kb-sink', String(v)); } catch (e) {}
+    rerunLast(); showAdjust(); if (v > 0) toast(lastOp?.sinkGap == null ? 'Nothing close enough to sink into.' : `Sunk ${v} mm in` + (lastOp.sinkGap > 0.005 ? ` (closed a ${lastOp.sinkGap.toFixed(2)} mm gap).` : '.'), lastOp?.sinkGap == null ? 'bad' : 'ok'); });
+  $('adj-fillmax').addEventListener('change', () => { $('exp-gap').value = Math.min(3, Math.max(0.05, +$('adj-fillmax').value || 0.5)); $('exp-gap').dispatchEvent(new Event('change')); });
+  $('adj-fill').addEventListener('click', () => { if (!lastOp) return; const a = lastOp.child, b = lastOp.fixed; acceptSnap(); fillGapCmd(a, b); });
   // these may need a fresh seat, which takes a moment: let the message paint first
   const slow = fn => () => { if (!lastOp) return; if (lastOp.mode === 'PLANE' && lastOp.p.seat !== false) { toast('Fitting the parts together…'); setTimeout(fn, 30); } else fn(); };
   $('adj-flip').addEventListener('input', slow(upd));
@@ -3505,7 +3868,7 @@ function flashPivot() {
 // ---------------------------------------------------------------------------
 const isSel = m => selection.includes(m);
 function paintSelection() { liveParts().forEach(m => m.material.emissive.set(m === selected ? '#4a3510' : isSel(m) ? '#2a1f09' : '#000000')); }
-/** mode: 'replace' (plain click), 'toggle' (Ctrl-click), 'add' */
+/** mode: 'replace' (plain click), 'toggle' (Ctrl+click), 'add' */
 function select(mesh, mode = 'replace') {
   if (benchSel) { benchSel = null; benchMark.visible = false; }
   connSel = null;
@@ -3719,6 +4082,8 @@ tc.addEventListener('mouseUp', () => {
 const eyeOpen = '<svg viewBox="0 0 16 16"><path d="M1 8s2.5-4.5 7-4.5S15 8 15 8s-2.5 4.5-7 4.5S1 8 1 8z"/><circle cx="8" cy="8" r="2"/></svg>';
 const eyeShut = '<svg viewBox="0 0 16 16"><path d="M2 10c1.5 1.5 3.5 2.5 6 2.5s4.5-1 6-2.5M3.5 11.5l-1 1.5M12.5 11.5l1 1.5M8 12.5V14"/></svg>';
 function renderOutliner() {
+  if ($('spcard') && !$('spcard').hidden) try { spSync(); } catch (e) {}
+  if ($('grp-panel') && !$('grp-panel').hidden) try { renderGroups(); } catch (e) {} else try { grpPreview(selected); } catch (e) {}
   const box = $('outliner'); box.innerHTML = '';
   const roots = liveParts().filter(p => !parentPart(p));
   $('part-count').textContent = liveParts().length ? `${liveParts().length} parts` : '';
@@ -3777,7 +4142,7 @@ function renderPartPanel() {
   if ($('dock-ws')) try { refreshMenus(); syncWsOps(); } catch (e) {}
   if (benchSel) return renderBenchPanel(el);
   if (connSel) { if (connInfo(connSel)) return renderConnPanel(el); connSel = null; }
-  if (!selected) { el.innerHTML = '<p class="note">Select a part to see its size and attachments. Ctrl-click or Ctrl-drag to select several.</p>'; return; }
+  if (!selected) { el.innerHTML = '<p class="note">Select a part to see its size and attachments. Ctrl+click or Ctrl+drag to select several.</p>'; return; }
   if (selection.length > 1) return renderMultiPanel(el);
   const p = selected, size = exactBox(p).getSize(V()), par = parentPart(p), j = jointOf(p);
   const name = document.createElement('input'); name.className = 'name-input'; name.id = 'part-name'; name.value = p.name; name.setAttribute('aria-label', 'Part name');
@@ -3810,7 +4175,7 @@ function renderPartPanel() {
   b('Delete', () => deleteSelected());
   wsFilterButtons(row); el.append(name, dl, row);
   axesRows(p, el);
-  shapeRows(p, el);
+  shapeRows(p, el); plugRows(p, el);
   growerRows(p, el);
   modifierRows(p, el);
   connectionRows(p, el);
@@ -3878,7 +4243,7 @@ function renderConnPanel(el) {
   }
   const add = document.createElement('div'); add.className = 'btnrow';
   const ab = document.createElement('button'); ab.type = 'button'; ab.className = 'btn'; ab.textContent = `Add magnet here (${magLabel(magSize())})`;
-  ab.title = `A pair of holes, one in ${ci.a.name} and one in ${ci.b.name}, where they meet along this connection. Size and fit come from the Magnet tool's bar. They move with the connection if you change it later.`;
+  ab.title = `A pair of holes, one in ${ci.a.name} and one in ${ci.b.name}, where they meet along this connection.`;
   ab.addEventListener('click', () => addConnMagnet(c)); add.append(ab); mbox.append(add); el.append(mbox);
 }
 let connStep = '0.1';
@@ -3914,7 +4279,7 @@ function connectionRows(p, el, { only = null } = {}) {
           }, `${p.name} now ${isH ? 'turns about' : 'slides along'} ${d.name}.`), { onCancel: renderPartPanel });
         }, isH ? 'Hinge axis' : 'Roller axis'));
       const val = num(jointValue(j), '0', isH ? 1 : 0.1, v => { pushUndo(); lastOp = null; const prev = linkedState(j); setJointValue(j, v || 0); const r = poseWithLinks(j, prev); afterHierarchyChange();
-        if (!r.ok) toast(`The linkage stops it at ${jointValue(j).toFixed(isH ? 1 : 2)}${isH ? '°' : ' mm'}: a piston or rail won't reach any further.`, 'bad'); }, isH ? 'Hinge angle in degrees' : 'Roller travel in mm'); val.id = 'conn-value';
+        if (!r.ok) toast(`The linkage stops it at ${jointValue(j).toFixed(isH ? 1 : 2)}${isH ? '°' : ' mm'}.`, 'bad'); }, isH ? 'Hinge angle in degrees' : 'Roller travel in mm'); val.id = 'conn-value';
       field(isH ? `Angle ${unit}` : `Travel ${unit}`, val);
       field(`Limits ${unit}`, num(jd.min, 'none', isH ? 1 : 0.1, v => change(() => { jd.min = v; constrainJoint(j); }), 'Lower limit'), document.createTextNode('to'),
         num(jd.max, 'none', isH ? 1 : 0.1, v => change(() => { jd.max = v; constrainJoint(j); }), 'Upper limit'));
@@ -3968,7 +4333,7 @@ function connectionRows(p, el, { only = null } = {}) {
     const who = sel([['', 'Connect also to…'], ...others.map(o => [o.uuid, o.name])], '', () => {}, 'Part to connect to');
     const kind = sel([['pin', 'with a pin'], ['rail-x', 'on a rail (its X)'], ['rail-y', 'on a rail (its Y)'], ['rail-z', 'on a rail (its Z)']], 'pin', () => {}, 'Connection kind');
     const go = document.createElement('button'); go.type = 'button'; go.className = 'btn'; go.textContent = 'Connect';
-    go.title = 'For pistons and linkages: keeps its own parent and also stays connected to this part where they meet. Posing then moves both to keep it together.';
+    go.title = 'For pistons and linkages: keeps its own parent and also stays connected to this part where they meet.';
     go.addEventListener('click', () => { const o = partByUuid(who.value); if (!o) { toast('Pick the part to connect to first.', 'bad'); return; }
       toast(`Finding where ${p.name} meets ${o.name}…`);
       setTimeout(() => change(() => { const k = kind.value; addLink(p, o, k === 'pin' ? 'pin' : 'rail', k === 'pin' ? 'z' : k.slice(5)); },
@@ -4080,7 +4445,7 @@ function makeOptionOf(part, to) {
   sl.members.push(part.uuid);
   if (parentPart(to)) shareSlotJoint(sl, to); else if (parentPart(part)) detach(part);
   applyOptions(); afterHierarchyChange(); select(to);
-  toast(`${part.name} is now an alternate for ${to.name} in "${sl.name}" (${sl.members.length} alternates). ${partById(sl.active)?.name} shows; switch in the Alternates tab or with the eye in the list.`, 'ok');
+  toast(`${part.name} is now an alternate for ${to.name} in "${sl.name}" (${sl.members.length} alternates).`, 'ok');
 }
 function setLoose(part) {
   pushUndo(); lastOp = null;
@@ -4088,7 +4453,7 @@ function setLoose(part) {
   if (sl) { sl.members = sl.members.filter(id => id !== part.uuid); part.userData.optOff = false; part.visible = true; }
   if (parentPart(part)) detach(part);
   applyOptions(); afterHierarchyChange(); select(part);
-  toast(`${part.name} is on its own now${sl ? `, no longer an alternate in "${sl.name}"` : ''}. Nothing moved.`);
+  toast(`${part.name} is on its own now${sl ? `, no longer an alternate in "${sl.name}"` : ''}.`);
 }
 function bindTreeDnD() {
   treeDnD($('outliner'), {
@@ -4149,7 +4514,7 @@ function commonName(names) {
 }
 function makeSlot() {
   const list = selection.length ? [...selection] : selected ? [selected] : [];
-  if (!list.length) { toast('Select the parts that can swap for each other first (Ctrl-click to pick several).', 'bad'); return; }
+  if (!list.length) { toast('Select the parts that can swap for each other first (Ctrl+click to pick several).', 'bad'); return; }
   pushUndo();
   // a part can only be in one slot: move it
   for (const sl of options.slots) sl.members = sl.members.filter(id => !list.some(m => m.uuid === id));
@@ -4311,7 +4676,7 @@ function indexed(g) { if (!g.index) g.setIndex(Array.from({ length: g.attributes
 function sprueMeshes(k) {                               // the plastic of one frame, with gates only to pieces still on it
   const f = sprues.frames[k];
   const gates = sprues.gates.filter(g => g.frame === k && (() => { const m = partById(g.part); return m && onSprue(m); })());
-  const g = mergeVertices(sprueGeometry(f, gates, SPRUE_BAR), 1e-4); g.computeVertexNormals();     // smooth, like moulded plastic
+  const g = f.flat ? sprueGeometry(f, gates, SPRUE_BAR) : mergeVertices(sprueGeometry(f, gates, SPRUE_BAR), 1e-4); g.computeVertexNormals();     // smooth, like moulded plastic (flat bars keep their edges)
   const mesh = new THREE.Mesh(g, sprueMat); mesh.updateMatrixWorld(true); return mesh;
 }
 function rebuildSprues() {
@@ -4432,7 +4797,69 @@ function putOnSprues() {
   const loose = liveParts().filter(m => m.parent === world && isVisibleChain(m));
   if (!loose.length) { toast('No loose parts to put on sprues.', 'bad'); return; }
   pushUndo(); lastOp = null;
-  if (layOnSprues(loose)) { afterHierarchyChange(); fitMat(true); frame(sceneBox()); toast(`${loose.length} piece${loose.length > 1 ? 's' : ''} on ${sprues.frames.length} sprue${sprues.frames.length > 1 ? 's' : ''}. Move or snap a piece to clip it off.`, 'ok'); }
+  if (layOnSprues(loose)) { afterHierarchyChange(); fitMat(true); frame(sceneBox()); toast(`${loose.length} piece${loose.length > 1 ? 's' : ''} on ${sprues.frames.length} sprue${sprues.frames.length > 1 ? 's' : ''}.`, 'ok'); }
+}
+/** Pieces on sprues laid out as a sprue photo shows them: where each sits, turned as it lies there, on runners traced from the photo. */
+async function spruesAsPhoto() {
+  if (!bk.spruePages.length) {
+    if (kit?.sprues?.length) await kitSprues();
+    else { const f = await new Promise(res => { const inp = Object.assign(document.createElement('input'), { type: 'file', accept: 'image/*', multiple: true, hidden: true, id: 'sp-photo-in' }); document.body.append(inp);
+      inp.addEventListener('change', () => { const l = [...inp.files]; inp.remove(); res(l); }); inp.addEventListener('cancel', () => { inp.remove(); res([]); }); inp.click(); }); if (f.length) await openSprues(f); else return; }
+  }
+  const its = bk.items.filter(it => it.sprue && it.part && partById(it.part)); if (!its.length) { toast('No part matched on a sprue photo yet.', 'bad'); return; }
+  const bank = await silhouetteBank(), med = a => { const v = a.filter(x => x > 0 && isFinite(x)).sort((p, q) => p - q); return v.length ? v[v.length >> 1] : 0; };
+  pushUndo(); lastOp = null; scene.updateMatrixWorld(true);
+  const sps = [...new Set(its.map(it => it.sp))].sort((a, b) => a - b), used = new Set(), out = { frames: [], gates: [], poses: {}, nums: {}, labels: {}, text: {} };
+  const placedAll = [], others = liveParts().filter(p => p.parent === world && isVisibleChain(p) && !its.some(it => it.part === p.uuid));
+  let fx = others.length ? sceneBox(others).max.x + 25 : 0, num = 1; const tg = {};
+  for (const sp of sps) {
+    const info = bk.spruePages[sp].info, mine = its.filter(it => it.sp === sp && !used.has(it.part)).sort((a, b) => (a.n ?? 1e9) - (b.n ?? 1e9));
+    const mmpp = med(mine.map(it => it.match?.rmm && it.rpx ? it.match.rmm / it.rpx : 0)); if (!mmpp || !mine.length) continue;
+    const P = (x, y) => [x * mmpp, -y * mmpp], placed = [];
+    for (const it of mine) {
+      const m = partById(it.part); if (!m || m.parent !== world) continue; used.add(it.part);
+      const R = drawnRotation(bank, it); m.updateMatrixWorld(true);
+      if (R) { const W = new THREE.Matrix4().extractRotation(m.matrixWorld), c = exactBox(m).getCenter(V()); applyWorld(m, Tr(c).multiply(R.clone().multiply(W.clone().transpose()).setPosition(0, 0, 0)).multiply(Tr(c.clone().negate()))); }
+      let sx = 0, sy = 0, n = 0; const w = it.x1 - it.x0; for (let k = 0; k < it.mask.length; k++) if (it.mask[k]) { sx += k % w; sy += (k / w) | 0; n++; }
+      const [X, Y] = P(it.x0 + sx / n, it.y0 + sy / n), b = exactBox(m), c = b.getCenter(V());
+      applyWorld(m, Tr(V(X - c.x, Y - c.y, 0))); placed.push({ m, it, thick: b.getSize(V()).z });
+    }
+    if (!placed.length) continue;
+    const z = Math.max(SPRUE_BAR * 0.6, ...placed.map(q => q.thick / 2));
+    for (const q of placed) { const c = exactBox(q.m).getCenter(V()); applyWorld(q.m, Tr(V(0, 0, z - c.z))); }
+    // the runners traced from the photo; the frame round them all
+    const bars = (info.lines || []).filter(l => Math.hypot(l[2] - l[0], l[3] - l[1]) > 0.5).map(l => [...P(l[0], l[1]), ...P(l[2], l[3])]);
+    const xs = bars.flatMap(b => [b[0], b[2]]), ys = bars.flatMap(b => [b[1], b[3]]), pb = sceneBox(placed.map(q => q.m));
+    const fr = { flat: true, letter: String.fromCharCode(65 + (out.frames.length % 26)), x0: Math.min(pb.min.x - 4, ...xs), y0: Math.min(pb.min.y - 4, ...ys), x1: Math.max(pb.max.x + 4, ...xs), y1: Math.max(pb.max.y + 4, ...ys), z, runners: [], dividers: [], bars, tags: [] };
+    // side by side with the photos before it
+    const dx = fx - fr.x0, dy = -(fr.y0 + fr.y1) / 2;
+    fr.x0 += dx; fr.x1 += dx; fr.y0 += dy; fr.y1 += dy; fr.bars = fr.bars.map(b => [b[0] + dx, b[1] + dy, b[2] + dx, b[3] + dy]);
+    for (const q of placed) applyWorld(q.m, Tr(V(dx, dy, 0)));
+    fx = fr.x1 + 25;
+    const k = out.frames.length; out.frames.push(fr);
+    const segs = [...fr.bars, [fr.x0, fr.y0, fr.x1, fr.y0], [fr.x0, fr.y1, fr.x1, fr.y1], [fr.x0, fr.y0, fr.x0, fr.y1], [fr.x1, fr.y0, fr.x1, fr.y1]];
+    const near = (p, s) => { const ax = s[0], ay = s[1], bx = s[2], by = s[3], L2 = (bx - ax) ** 2 + (by - ay) ** 2 || 1, t = Math.max(0, Math.min(1, ((p.x - ax) * (bx - ax) + (p.y - ay) * (by - ay)) / L2)); return V(ax + t * (bx - ax), ay + t * (by - ay), z); };
+    for (const q of placed) {
+      const m = q.m; m.updateMatrixWorld(true); const inv = m.matrixWorld.clone().invert(), c = exactBox(m).getCenter(V());
+      // a gate from the nearest runner or two to the nearest point of the piece
+      const cand = segs.map(sg => { const a = near(c, sg), h = m.geometry.boundsTree.closestPointToPoint(a.clone().applyMatrix4(inv), tg); if (!h) return null;
+        const bp = h.point.clone().applyMatrix4(m.matrixWorld), a2 = near(bp, sg); return { a: a2, b: bp, L: a2.distanceTo(bp) }; }).filter(Boolean).sort((x, y) => x.L - y.L);
+      const use = cand.filter((g, i) => i === 0 || (g.L < cand[0].L * 1.6 + 2 && g.b.distanceTo(cand[0].b) > 4)).slice(0, 2);
+      for (const g of use) { const d = g.b.clone().sub(g.a), L = d.length() || 1; out.gates.push({ part: m.uuid, frame: k, a: g.a.toArray(), b: g.b.clone().addScaledVector(d, 0.35 / L).toArray(), r0: SPRUE_BAR * 0.46, r1: Math.min(0.7, SPRUE_BAR * 0.26) }); }
+      const text = q.it.n != null ? String(q.it.n) : shortLabel(m.name), at = use[0]?.a || V(c.x, fr.y0, z), tw = Math.min(tagWidth(text), 9);
+      fr.tags.push([at.x, at.y, tw]); out.labels[m.uuid] = [at.x, at.y, z + SPRUE_BAR * 0.28 + 0.02]; out.text[m.uuid] = text;
+      out.nums[m.uuid] = q.it.n ?? num; num++; out.poses[m.uuid] = m.matrixWorld.toArray(); placedAll.push(m);
+    }
+  }
+  if (!out.frames.length) { undo(); toast('Couldn\'t work out the photo\'s scale.', 'bad'); return; }
+  if (!others.length) { const bb = sceneBox(placedAll), d = V(-(bb.min.x + bb.max.x) / 2, 0, 0), T = Tr(d);
+    for (const f of out.frames) { f.x0 += d.x; f.x1 += d.x; f.bars = f.bars.map(b => [b[0] + d.x, b[1], b[2] + d.x, b[3]]); f.tags = f.tags.map(([x, y, w]) => [x + d.x, y, w]); }
+    for (const g of out.gates) { g.a = V(...g.a).applyMatrix4(T).toArray(); g.b = V(...g.b).applyMatrix4(T).toArray(); }
+    for (const id in out.labels) out.labels[id] = V(...out.labels[id]).applyMatrix4(T).toArray();
+    for (const m of placedAll) { applyWorld(m, T); out.poses[m.uuid] = m.matrixWorld.toArray(); } }
+  sprues = out; $('dlg-build').hidden = true;
+  afterHierarchyChange(); fitMat(true); markDirty(); frame(sceneBox());
+  toast(`${placedAll.length} piece${placedAll.length === 1 ? '' : 's'} on ${out.frames.length} sprue${out.frames.length === 1 ? '' : 's'}, as in the photo.`, 'ok');
 }
 async function exportSprues(only) {
   if (!sprues) return; scene.updateMatrixWorld(true);
@@ -4464,11 +4891,13 @@ function putAway(kind) {
 }
 const assets = new Map();    // key -> { type, name, data: ArrayBuffer }
 const kitFx = new THREE.Group(); scene.add(kitFx);
+const mtFx = new THREE.Group(); scene.add(mtFx);      // the booklet's pages laid out on the table
 const PDFJS = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/';
 const book = { doc: null, key: null, pages: new Map(), n: 0, v: 0, busy: false, mode: 'pdf' };
 
+const SPRUE_NAME = /sprue|runner/i;
 function pickArt(list) {
-  const imgs = list.filter(x => /\.(jpe?g|png|webp|gif)$/i.test(x.file.name));
+  const imgs = list.filter(x => /\.(jpe?g|png|webp|gif)$/i.test(x.file.name) && !/sprue/i.test(x.file.name));
   if (!imgs.length) return null;
   const score = x => (/(box|cover|front|art|kit)/i.test(x.file.name) ? 1e12 : 0) + x.file.size;
   return imgs.sort((a, b) => score(b) - score(a))[0];
@@ -4488,15 +4917,18 @@ const assetBlob = key => { const a = assets.get(key); return a ? new Blob([a.dat
 /** Make the kit for a folder that came with box art and/or instructions. */
 async function makeKit(name, list, pieces, opts = {}) {
   const art = pickArt(list), man = pickManual(list);
-  if (!art && !man && !opts.always) return;
+  // photos of the sprues (named so: "…Sprue…"), for reading which part each number is
+  const sprueImgs = list.filter(x => /\.(jpe?g|png|webp)$/i.test(x.file.name) && x !== art && SPRUE_NAME.test(x.file.name));
+  if (!art && !man && !sprueImgs.length && !opts.always) return;
   const image = art ? await addAsset(art.file) : null, pdf = man ? await addAsset(man.file) : null;
+  const sprueAssets = []; for (const x of sprueImgs) sprueAssets.push({ asset: await addAsset(x.file), name: x.file.name });
   let aspect = 1.45;
   if (image) { try { const bm = await createImageBitmap(assetBlob(image)); aspect = bm.width / bm.height; bm.close?.(); } catch (e) {} }
   const W = 140, D = Math.min(Math.max(W / aspect, 60), 200), H = 30;
   const dirs = [...new Set(list.filter(x => /\.stl$/i.test(x.file.name)).map(x => x.path.split('/').slice(1, -1).join('/')).filter(Boolean))];
   const bb = sceneBox(), c = bb.isEmpty() ? V() : bb.getCenter(V());
   const x = bb.isEmpty() ? -W / 2 - 20 : bb.min.x - 30 - W / 2;
-  kit = { name, dirs, image, pdf, pdfName: man?.file.name || null, artName: art?.file.name || null, W, D, H, at: [x, c.y, H / 2], pieces, bookAspect: 0.707, state: opts.state || 'closed' };
+  kit = { name, dirs, image, pdf, pdfName: man?.file.name || null, artName: art?.file.name || null, sprues: sprueAssets, W, D, H, at: [x, c.y, H / 2], pieces, bookAspect: 0.707, state: opts.state || 'closed' };
   kit.bookAt = [x - W / 2 + 34, c.y - D / 2 - 52, 1.3];
   await buildKit();
 }
@@ -4853,7 +5285,7 @@ function kitHit(ev) {
   if (!h || (parts && parts.distance < h.distance)) return null;
   return h.object.userData.kit || null;
 }
-function benchBox() { const b = sceneBox(); for (const fx of [kitFx, sprueFx]) { fx.updateMatrixWorld(true); if (fx.children.length) b.union(new THREE.Box3().setFromObject(fx)); } return b; }
+function benchBox() { const b = sceneBox(); for (const fx of [kitFx, sprueFx, mtFx]) { fx.updateMatrixWorld(true); if (fx.children.length) b.union(new THREE.Box3().setFromObject(fx)); } return b; }
 
 // the flip-through viewer
 function spreadOf(v) { return v === 0 ? [null, 1] : [2 * v, 2 * v + 1 <= book.n ? 2 * v + 1 : null]; }
@@ -5082,7 +5514,7 @@ function removeSprue(k) {
 }
 function sectionPanel(el) {
   const head = document.createElement('div'); head.className = 'multi-head'; head.textContent = 'Section plane';
-  const sm = document.createElement('small'); sm.textContent = 'Move (G) slides it (its blue arrow pushes it through the model); Rotate (R) turns it. The arrow on the plane points to the side that stays. X turns the section off.'; head.append(sm);
+  const sm = document.createElement('small'); sm.textContent = 'Move (G) slides it, Rotate (R) turns it.'; head.append(sm);
   const row = document.createElement('div'); row.className = 'btnrow';
   const b = (txt, fn, title) => { const x = document.createElement('button'); x.className = 'btn'; x.type = 'button'; x.textContent = txt; if (title) x.title = title; x.addEventListener('click', fn); row.append(x); };
   b('Flip', sectionFlip, 'Keep the other side'); b('Face the view', sectionFaceView, 'Turn it square to where you are looking from'); b('Turn off', () => setFitPinned(false));
@@ -5157,7 +5589,7 @@ async function addRefImage(file) {
   pushUndo();
   const r = { id: uid(), asset: key, name: file.name.replace(/\.[^.]+$/, ''), aspect, pos: c.toArray(), quat: camera.quaternion.toArray(), w, opacity: 0.6, behind: true, locked: false, visible: true, flip: false };
   refs.push(r); await rebuildRefs(); markDirty(); renderOutliner(); selectBench('ref', r.id);
-  toast(`Added ${r.name} facing this view, behind the parts. Move (G) and Rotate (R) place it; set its size and see-through in Properties.`, 'ok');
+  toast(`Added ${r.name} facing this view, behind the parts.`, 'ok');
 }
 function removeRef(id) { pushUndo(); refs = refs.filter(r => r.id !== id); if (benchSel?.kind === 'ref' && benchSel.k === id) { benchSel = null; benchMark.visible = false; tc.detach(); } rebuildRefs(); markDirty(); renderOutliner(); renderPartPanel(); }
 function refPanel(el, o) {
@@ -5490,7 +5922,59 @@ async function openRelief(blob = null, name = '') {
   if (blob) await reliefPicture(blob, name);
 }
 function closeRelief() { $('relief').hidden = true; }
+/**
+ * Ready patterns for a relief, drawn here as a picture that tiles (its right edge meets its left, its top its
+ * bottom): dark is raised. Laid on with Fill the face and no gap, the copies run on as one pattern.
+ */
+const RL_PATTERNS = {
+  hazard: { name: 'Hazard stripes', mm: 20, h: 0.6 },
+  checker: { name: 'Checkered', mm: 16, h: 0.5 },
+  tread: { name: 'Tread plate', mm: 16, h: 0.5 },
+  hex: { name: 'Hex plates', mm: 12, h: 0.6, aspect: Math.sqrt(3) },
+  grille: { name: 'Vent slots', mm: 16, h: 0.8 },
+  rivets: { name: 'Rivets', mm: 12, h: 0.5 },
+  chevron: { name: 'Chevrons', mm: 20, h: 0.6 },
+  grate: { name: 'Grating', mm: 12, h: 0.6 },
+  brick: { name: 'Bricks', mm: 24, h: 0.6 },
+};
+function patternBitmap(kind, W = 512) {
+  const P = RL_PATTERNS[kind], H = Math.round(W * (P.aspect || 1)), cv = new OffscreenCanvas(W, H), cx = cv.getContext('2d'), im = cx.createImageData(W, H);
+  const fr = v => v - Math.floor(v);
+  const seg = (px, py, ax, ay, bx, by) => { const dx = bx - ax, dy = by - ay, t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy))); return Math.hypot(px - ax - t * dx, py - ay - t * dy); };
+  const inside = (u, v) => {                                  // u, v: 0…1 across the tile (v down)
+    switch (kind) {
+      case 'hazard': return fr((u + v) * 2) < 0.5;            // two stripe pairs, 45°
+      case 'checker': return (Math.floor(u * 4) + Math.floor(v * 4)) % 2 === 0;
+      case 'tread': { const i = Math.floor(u * 4), j = Math.floor(v * 4), x = fr(u * 4) - 0.5, y = fr(v * 4) - 0.5, s = (i + j) % 2 ? 1 : -1;
+        return seg(x, y, -0.25, -0.25 * s, 0.25, 0.25 * s) < 0.12; }
+      case 'hex': {                                           // flat-topped hexes, circumradius 0.5: the tile is 1.5 × √3
+        const X = u * 1.5, Y = v * Math.sqrt(3), k = Math.sqrt(3) / 2 * 0.5; let best = 9;
+        for (let i = -1; i <= 2; i++) for (let j = -1; j <= 2; j++) {
+          const dx = Math.abs(X - i * 0.75), dy = Math.abs(Y - (j * Math.sqrt(3) / 2 + (i & 1 ? Math.sqrt(3) / 4 : 0)));
+          const d = Math.max(dy, dx * Math.sqrt(3) / 2 + dy / 2) / k; if (d < best) best = d; }
+        return best < 0.84; }
+      case 'grille': { const j = Math.floor(v * 4), x = fr(u * 2 + (j % 2) * 0.5), y = fr(v * 4);
+        return seg(x, y, 0.25, 0.5, 0.75, 0.5) < 0.15; }
+      case 'rivets': return Math.hypot(fr(u * 3) - 0.5, fr(v * 3) - 0.5) < 0.2;
+      case 'chevron': { const y = fr(v * 2 + Math.abs(u - 0.5)); return y < 0.42; }
+      case 'grate': return fr(u * 4) < 0.22 || fr(v * 4) < 0.22;
+      case 'brick': { const j = Math.floor(v * 4), x = fr(u * 2 + (j % 2) * 0.5), y = fr(v * 4); return x > 0.04 && x < 0.96 && y > 0.09 && y < 0.91; }
+    }
+    return false;
+  };
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { const k = 4 * (y * W + x), on = inside((x + 0.5) / W, (y + 0.5) / H); const g = on ? 20 : 240; im.data[k] = im.data[k + 1] = im.data[k + 2] = g; im.data[k + 3] = 255; }
+  cx.putImageData(im, 0, 0); return cv.transferToImageBitmap();
+}
+async function reliefPattern(kind) {
+  const P = RL_PATTERNS[kind]; if (!P) return;
+  rl.img?.close?.(); rl.img = patternBitmap(kind); rl.name = P.name; rl.pattern = kind;
+  rl.mode = 'flat'; rl.raise = 'dark'; syncReliefSegs();
+  $('rl-w').value = P.mm; $('rl-h').value = P.h; $('rl-bev').value = 0; $('rl-base').value = 0; $('rl-blur').value = 0; $('rl-blur-n').textContent = '0';
+  $('rl-name').textContent = `${P.name} · tiles every ${P.mm} mm`;
+  rl.tAuto = true; reliefField(); $('rl-make').disabled = $('rl-place').disabled = false;
+}
 async function reliefPicture(blob, name) {
+  rl.pattern = null; $('rl-pattern').value = '';
   try { rl.img?.close?.(); rl.img = await createImageBitmap(blob); } catch (e) { toast(`Couldn't read ${name || 'that'} as a picture.`, 'bad'); return; }
   rl.name = (name || 'Relief').replace(/\.[^.]+$/, ''); $('rl-name').textContent = `${rl.name} · ${rl.img.width} × ${rl.img.height} px`;
   rl.tAuto = true; reliefField(); $('rl-make').disabled = $('rl-place').disabled = false;
@@ -5519,7 +6003,7 @@ function reliefPreview() {
   if (mode !== 'image') {                                             // the traced outline
     const loops = traceOutline(f, w, h, t), k = W / w; cx.strokeStyle = '#2f8fc0'; cx.lineWidth = 1.2;
     for (const l of loops) { cx.beginPath(); l.forEach(([x, y], i) => i ? cx.lineTo((x + 0.5) * k, (y + 0.5) * k) : cx.moveTo((x + 0.5) * k, (y + 0.5) * k)); cx.closePath(); cx.stroke(); }
-    $('rl-note').textContent = `${loops.length} outline${loops.length === 1 ? '' : 's'} traced${rl.raise === 'auto' ? `, ${rl.found} parts raised` : ''}. The picture is read as is: no AI.`;
+    $('rl-note').textContent = `${loops.length} outline${loops.length === 1 ? '' : 's'} traced${rl.raise === 'auto' ? `, ${rl.found} parts raised` : ''}.`;
   } else $('rl-note').textContent = 'The whole picture becomes a panel, its brightness the height. The picture is read as is: no AI.';
   const wmm = +$('rl-w').value || 30; $('rl-size').textContent = `× ${(wmm * h / w).toFixed(1)} mm`;
 }
@@ -5531,7 +6015,7 @@ function syncReliefSegs() {
 async function makeRelief(place) {
   if (!rl.field || rl.busy) return;
   const p = { field: rl.field, w: rl.w, h: rl.h, t: rl.t, mode: rl.mode, width: Math.max(1, +$('rl-w').value || 30), height: Math.max(0.1, +$('rl-h').value || 1),
-    low: Math.max(0.05, +$('rl-lo').value || 0.3), bevel: Math.max(0, +$('rl-bev').value || 0), base: Math.max(0, +$('rl-base').value || 0) };
+    low: Math.max(0.05, +$('rl-lo').value || 0.3), bevel: Math.max(0, +$('rl-bev').value || 0), base: Math.max(0, +$('rl-base').value || 0), pattern: rl.pattern || null };
   p.cell = Math.max(0.08, p.width / (+$('rl-detail').value * 0.5));      // fine enough to wrap and to print, no finer
   if (p.bevel > 0 || p.mode !== 'flat') p.cell = Math.min(p.cell, Math.max(0.03, (p.bevel || p.cell * 3) / 4));   // a slope needs a few rows to look smooth
   rl.busy = true; loading.show('Making the relief'); loading.set(0.3, 'Tracing the outline and building the solid…'); await nextFrame();
@@ -5555,7 +6039,7 @@ async function makeRelief(place) {
 // ---- placing a relief on a part
 // rp: { m (the relief), target, pL / nL (the spot and its normal, in the target's frame), right (the view's right, world),
 //       seedTri (the triangle clicked), baseList (the face round it, up to its sharp edges), added / removed (faces
-//       Shift-clicked in or out), face: { list, set, kind } (the faces it goes on), regionVer,
+//       Shift+clicked in or out), face: { list, set, kind } (the faces it goes on), regionVer,
 //       uv (each of their corners laid flat, mm, in the X0/Y0 frame from the spot: seen straight on, or unfolded round
 //       the corners), dom (the triangles laid flat), off: [x, y] (mm across that flat layout from the spot),
 //       rep ('once' | 'grid' | 'fill'), cache / cacheKey (the laid-out copies), running / again, outline, before }
@@ -5567,8 +6051,12 @@ function startReliefPlace(m) {
   $('rlplace').hidden = false; $('rp-ctl').hidden = $('rp-again').hidden = $('rp-done').hidden = true; rpStatus('');
   $('rp-note').textContent = `Click where ${m.name} goes on a part. It lies on the surface there, facing out.`;
   $('rp-spin').value = $('rp-spin-n').value = 0; $('rp-size').value = 100; $('rp-trim').checked = false;
+  $('rp-thick').value = reliefTop(m).toFixed(2);
+  if (m.userData.part.relief?.params?.pattern) { rp.rep = 'fill'; $('rp-gap').value = 0; $('rp-trim').checked = true; $('rp-margin').value = 0; }
   setRpOff(0, 0); syncRpRows();
 }
+/** How high a relief stands as it was made (mm). */
+function reliefTop(m) { const i = m?.userData.part.relief; if (i?.size?.[2]) return i.size[2]; const g = i?.flat || m?.geometry; g?.computeBoundingBox?.(); return g?.boundingBox ? g.boundingBox.max.z : 1; }
 function endReliefPlace(keep = true) {
   $('rp-bake').hidden = true; $('rp-btns').hidden = false;
   if (!rp) return;
@@ -5891,7 +6379,7 @@ function reliefPlaceClick(hit, shift = false) {
   if (!hit) { toast('Click a spot on a part.'); return; }
   // Shift: take a face in, or out (it's on another part: no)
   if (shift && rp.target) {
-    if (hit.object !== rp.target && !rp.copies?.includes(hit.object)) { toast(`Shift-click faces on ${rp.target.name}, the part it's going on.`); return; }
+    if (hit.object !== rp.target && !rp.copies?.includes(hit.object)) { toast(`Shift+click faces on ${rp.target.name}, the part it's going on.`); return; }
     const res = pickSurface(topoOf(rp.target), rp.target.matrixWorld.clone(), hit.faceIndex, hit.point, settings());
     const l = res.err || !res.region?.length ? [hit.faceIndex] : res.region;
     { const lp = hit.point.clone().applyMatrix4(rp.target.matrixWorld.clone().invert()).toArray(); (rp.face?.set.has(hit.faceIndex) ? (rp.remPts ||= []) : (rp.addPts ||= [])).push(lp); }
@@ -5901,7 +6389,7 @@ function reliefPlaceClick(hit, shift = false) {
   }
   // on the relief, or elsewhere on the same faces: slide it there
   if (rp.kind === 'scatter' && rp.target && (rp.copies.includes(hit.object) || (hit.object === rp.target && rp.face?.set.has(hit.faceIndex)))) {
-    toast('Shift-click faces to add them or take them out; Shuffle for a new pattern; click another face or part to start over there.'); return;
+    toast('Shift+click faces to add them or take them out.'); return;
   }
   if (rp.target && (hit.object === rp.m || (hit.object === rp.target && rp.face?.set.has(hit.faceIndex)))) {
     const f = rp.face ? rpFlatOf(hit.point) : null;
@@ -5921,8 +6409,8 @@ function reliefPlaceClick(hit, shift = false) {
   rp.off = [0, 0]; rpRegion();
   if (!rp.face && (rp.rep === 'fill' || $('rp-trim').checked)) { rp.rep = rp.rep === 'fill' ? 'once' : rp.rep; $('rp-trim').checked = false; }
   $('rp-ctl').hidden = $('rp-again').hidden = $('rp-done').hidden = false; syncRpRows();
-  $('rp-note').textContent = rp.kind === 'scatter' ? `On ${t.name}, over the faces outlined in blue. Shift-click faces to add or take them out; Shuffle for a new pattern; then Done.`
-    : `On ${t.name}. Click elsewhere on ${rp.face ? 'the outlined faces' : 'it'} to slide it there, Shift-click faces to add or take them out; turn, size, repeat or wrap it, then Done.`;
+  $('rp-note').textContent = rp.kind === 'scatter' ? `On ${t.name}, over the faces outlined in blue. Shift+click faces to add or take them out; Shuffle for a new pattern; then Done.`
+    : `On ${t.name}. Click elsewhere on ${rp.face ? 'the outlined faces' : 'it'} to slide it there, Shift+click faces to add or take them out; turn, size, repeat or wrap it, then Done.`;
   reliefReplace();
 }
 function rpCentre() {
@@ -6066,7 +6554,7 @@ function startClean(m = selected) {
   toast(`Cleaning out ${m.name}… (a big messy mesh can take a minute)`);
   evalStack(m).then(() => { const md = m.userData.part.mods?.at(-1); if (!md || md.type !== 'clean') return;
     if (md.err) toast(`Couldn't clean it out: ${md.err}`, 'bad');
-    else toast(`${m.name} cleaned out: ${cleanSummary(md.stats)}. It's a modifier: change it, turn it off or Apply it in Properties › Modifiers.`, 'ok'); });
+    else toast(`${m.name} cleaned out: ${cleanSummary(md.stats)}.`, 'ok'); });
 }
 function cleanSummary(st) {
   if (!st) return 'working it out…';
@@ -6214,7 +6702,7 @@ async function modHitClick(hit, ev) {
     pushUndo();
     if (kind === 'split-new') { const mods = ensureStack(m); mods.push({ id: newModId(), type: 'split', name: MOD_NAMES.split, on: true, p: { ...SPLIT_DEFAULT, seed: (Math.random() * 2 ** 31) | 0 }, at: splitAtFromView(m, hit.point) }); select(m); }
     else { const keepView = mod.at; mod.at = { ...keepView, pL: hit.point.clone().applyMatrix4(m.matrixWorld.clone().invert()).toArray() }; }
-    evalStack(m).then(() => { const md = m.userData.part.mods?.at(-1); if (kind === 'split-new' && md?.err) toast(`Couldn't split it: ${md.err}`, 'bad'); else if (kind === 'split-new') toast(`${m.name} is split, as a modifier: set the break's style, turn, tilt and pull it apart in Properties › Modifiers; Apply makes the two halves separate parts.`, 'ok'); });
+    evalStack(m).then(() => { const md = m.userData.part.mods?.at(-1); if (kind === 'split-new' && md?.err) toast(`Couldn't split it: ${md.err}`, 'bad'); else if (kind === 'split-new') toast(`${m.name} is split, as a modifier.`, 'ok'); });
     return;
   }
   if (!hit || hit.object !== m) { toast(`That wasn't on ${m.name}: the hit stays where it was.`); return; }
@@ -6378,7 +6866,7 @@ async function splitGeometry(m, g, mod) {
 function startSplit(m = selected) {
   if (!m || !isPart(m)) { toast('Select the part to split first, then Split.', 'bad'); return; }
   endCrack(false); endReliefPlace(false);
-  modHit = { m, kind: 'split-new' }; toast(`Click where to cut ${m.name}. The cut runs up the screen through that spot; turn and tilt it after.`);
+  modHit = { m, kind: 'split-new' }; toast(`Click where to cut ${m.name}.`);
 }
 function splitAtFromView(m, point) {
   const inv = m.matrixWorld.clone().invert(), loc = a => a.clone().transformDirection(inv).toArray();
@@ -6386,7 +6874,7 @@ function splitAtFromView(m, point) {
 }
 
 // ---- placing settings, kept on a relief or scatter modifier so its placement can be changed later
-const RP_VALS = ['rp-spin', 'rp-spin-n', 'rp-size', 'rp-sink', 'rp-cols', 'rp-rows', 'rp-gap', 'rp-margin', 'rp-turn', 'sc-n', 'sc-gap', 'sc-smin', 'sc-smax', 'sc-jit', 'sc-tilt', 'sc-axis', 'sc-margin', 'sc-poke'];
+const RP_VALS = ['rp-spin', 'rp-spin-n', 'rp-size', 'rp-thick', 'rp-sink', 'rp-cols', 'rp-rows', 'rp-gap', 'rp-margin', 'rp-turn', 'sc-n', 'sc-gap', 'sc-smin', 'sc-smax', 'sc-jit', 'sc-tilt', 'sc-axis', 'sc-margin', 'sc-poke'];
 const RP_CHECKS = ['rp-wrap', 'rp-trim', 'rp-corners', 'sc-inside', 'sc-through'];
 function rpSettings() {
   return { pL: rp.pL.toArray(), nL: rp.nL.toArray(), right: rp.right.toArray(), off: [...rp.off], rep: rp.rep, turn: rp.turn || 'random', seed: rp.seed ?? 0,
@@ -6427,6 +6915,7 @@ async function editPlacement(t, mod, { shuffle = false } = {}) {
   const pt = t.userData.part; t.geometry = gIn; pt.topo = null; kids.forEach(k => { k.visible = true; });
   rp = { kind: mod.type, m: mod.type === 'relief' ? kids[0] : null, src, copies: mod.type === 'scatter' ? kids : [], target: t, before, off: [...(s.off || [0, 0])], rep: s.rep || 'once',
     turn: s.turn || 'random', seed: shuffle ? (Math.random() * 2 ** 31) | 0 : s.seed, added: [], removed: new Set(), addPts: [...(s.addPts || [])], remPts: [...(s.remPts || [])], regionVer: 0, mod };
+  if (mod.type === 'relief') $('rp-thick').value = reliefTop(kids[0]).toFixed(2);
   applyRpSettings(s);
   $('rlplace').dataset.kind = mod.type; $('rp-title').textContent = mod.type === 'scatter' ? `Change the scatter on ${t.name}` : `Change ${kids[0].name}`;
   $('rlplace').hidden = false; $('rp-ctl').hidden = $('rp-again').hidden = $('rp-done').hidden = false; rpStatus('');
@@ -6439,7 +6928,7 @@ async function editPlacement(t, mod, { shuffle = false } = {}) {
   rp.added = rp.addPts.map(a => regionAt(V().fromArray(a)));
   for (const a of rp.remPts) regionAt(V().fromArray(a)).forEach(x => rp.removed.add(x));
   rpRegion(); syncRpRows();
-  $('rp-note').textContent = mod.type === 'scatter' ? `Changing the scatter on ${t.name}. Shift-click faces in or out; click another face to start over there; then Done.`
+  $('rp-note').textContent = mod.type === 'scatter' ? `Changing the scatter on ${t.name}. Shift+click faces in or out; click another face to start over there; then Done.`
     : `Changing ${kids[0].name} on ${t.name}. Click elsewhere on the outlined faces to slide it there; then Done.`;
   reliefReplace();
 }
@@ -6449,7 +6938,7 @@ async function editPlacement(t, mod, { shuffle = false } = {}) {
  * Click spots on any parts and an ooze is strung between them: drooping, lumpy, with pustules, drips and a splat
  * where it sticks. Each new spot is joined to the current one (the last placed, or the one you clicked), straight
  * across (Curve bends it out of the surfaces first). Click a spot to make it current and carry on from there (a
- * branch); Shift-click another spot to join the two (or part them); drag a spot to move it; Delete takes the current
+ * branch); Shift+click another spot to join the two (or part them); drag a spot to move it; Delete takes the current
  * one off. It's a part of its own, fixed to the part it starts on; the spots and joins are kept (on the parts they're
  * on), so Change ooze… opens it again, and it follows those parts if they've moved.
  */
@@ -6502,8 +6991,8 @@ function startOoze(m = null) {
   oz.links = kept ? JSON.parse(JSON.stringify(kept.links || chainLinks(kept.anchors.length))) : []; oz.cur = oz.anchors.length ? oz.anchors.length - 1 : null;
   if (kept) setOozeParams(kept.params); else $('oz-curve').value = 0;
   $('ooze').hidden = false; $('oz-title').textContent = kept ? `Change ${m.name}` : 'Ooze & growths';
-  $('oz-note').textContent = kept ? 'Click on a part to carry it on from the gold spot; click a spot to carry on from that one instead, Shift-click another to join them, drag one to move it. Then Done.'
-    : 'Click spots on the parts to string it between: each joins the gold (current) spot. Click a spot to branch from it, Shift-click to join two, drag to move, Delete to take one off.';
+  $('oz-note').textContent = kept ? 'Click on a part to carry it on from the gold spot; click a spot to carry on from that one instead, Shift+click another to join them, drag one to move it. Then Done.'
+    : 'Click spots on the parts to string it between: each joins the gold (current) spot. Click a spot to branch from it, Shift+click to join two, drag to move, Delete to take one off.';
   oozeStatus(''); ozSync(); syncGizmo();
   if (kept) oozeRedo();
 }
@@ -6533,7 +7022,7 @@ function oozeSpotClick(i, shift) {
     oz.cur = i; ozSync(); oozeRedo(); return;
   }
   oz.cur = oz.cur === i ? null : i; ozSync();
-  oozeStatus(oz.cur == null ? 'No spot picked: the next click starts a new strand.' : 'The gold spot: click on a part to carry on from it, Shift-click another spot to join them.');
+  oozeStatus(oz.cur == null ? 'No spot picked: the next click starts a new strand.' : 'The gold spot: click on a part to carry on from it, Shift+click another spot to join them.');
 }
 /** Take the current spot off (and its joins). */
 function oozeDeleteSpot() {
@@ -6641,7 +7130,7 @@ function bindOoze() {
     m.userData.part.ooze = { anchors: JSON.parse(JSON.stringify(oz.anchors)), links: JSON.parse(JSON.stringify(oz.links)), params: oozeParams(), seed: oz.seed };
     if (first && m.parent !== first) { detach(m); first.attach(m); }         // it rides on the part it starts from
     pushUndo(oz.before); endOoze(true); afterHierarchyChange(); select(m);
-    toast(`${m.name} is on, fixed to ${first?.name || 'the bench'}. Change ooze… in its Properties opens it again.`, 'ok');
+    toast(`${m.name} is on, fixed to ${first?.name || 'the bench'}.`, 'ok');
   });
   $('oz-cancel').addEventListener('click', () => { endOoze(false); toast('No ooze.'); });
 }
@@ -6694,7 +7183,7 @@ function crackClick(hit, ev) {
   dm.pL = h.point.clone().applyMatrix4(inv); dm.nL = n.clone().transformDirection(inv); dm.thick = back ? back.distance + 1e-3 : 2;
   dm.right = V(1, 0, 0).applyQuaternion(camera.quaternion);
   $('dm-ctl').hidden = $('dm-done').hidden = false;
-  $('dm-note').textContent = `Hit on ${m.name} (${dm.thick.toFixed(2)} mm thick there). Click elsewhere to hit it there instead; Shuffle for new cracks; then Done.`;
+  $('dm-note').textContent = `Hit on ${m.name} (${dm.thick.toFixed(2)} mm thick). Click elsewhere to move it.`;
   crackRedo();
 }
 function crackRedo() {
@@ -6735,7 +7224,7 @@ function bindCrack() {
     const m = dm.m, mods = ensureStack(m, dm.g0, dm.gk0), mod = { id: newModId(), type: 'crack', name: MOD_NAMES.crack, on: true, p: crackCardParams(dm.seed), hit: dmHit(dm) };
     mods.push(mod); modCache.set(m.uuid + ':' + mod.id, { inG: dm.g0, key: modKey(m, mod), out: m.geometry });
     pushUndo(dm.before); endCrack(true); select(m); evalStack(m);
-    toast(`${m.name} is cracked and caved in, as a modifier: turn it off, change it or Apply it in Properties › Modifiers.`, 'ok'); });
+    toast(`${m.name} is cracked and caved in, as a modifier.`, 'ok'); });
   $('dm-cancel').addEventListener('click', () => { endCrack(false); toast('Left it as it was.'); });
 }
 
@@ -6890,7 +7379,7 @@ function burstDone() {
   { const m = bz.m, mods = ensureStack(m, bz.g0, bz.gk0), mod = { id: newModId(), type: 'burst', name: MOD_NAMES.burst, on: true, p: burstParams(bz.seed), hit: bzHit(bz) };
     mods.push(mod); modCache.set(m.uuid + ':' + mod.id, { inG: bz.g0, key: modKey(m, mod), out: m.geometry });
     pushUndo(bz.before); endBurst(true); select(m); evalStack(m);
-    toast(`${m.name} has burst open, as a modifier: turn it off, change it or Apply it in Properties › Modifiers. Burst again for more.`, 'ok'); }
+    toast(`${m.name} has burst open, as a modifier.`, 'ok'); }
 }
 
 // ---- basic shapes: cube, sphere, pyramid, cylinder
@@ -6970,7 +7459,7 @@ let gp = null;                                    // placing a new growth: the n
 function startGrowth() {
   endCrack(false); endBurst(false); endReliefPlace(false); endGrowPlace();
   setTimeout(syncGizmo); gp = { size: selected ? Math.max(2, Math.round(Math.max(...exactBox(selected).getSize(V()).toArray()) * 0.12)) : 8 };
-  toast('Click where the growth goes (on any part: it goes with that part). Then move it and size it like any part.');
+  toast('Click where the growth goes (on any part: it goes with that part).');
 }
 function endGrowPlace() { if (!gp) return; gp = null; syncGizmo(); }
 async function growClick(hit) {
@@ -6982,7 +7471,7 @@ async function growClick(hit) {
   m.position.copy(world.worldToLocal(at)); m.userData.part.grower = q; styleDraft(m, true);
   m.updateMatrixWorld(true); on.attach(m);                            // it goes where that part goes
   afterHierarchyChange(); select(m); setTool('move');
-  toast(`An outline of where the growth goes, on ${on.name}: drag it into place, size it ([ and ] or in Properties), then Grow it.`, 'ok');
+  toast(`An outline of where the growth goes, on ${on.name}.`, 'ok');
 }
 async function growBallGeometry(q) {
   const r = await solidJob({ growball: { r: q.r, lumps: q.lumps, ridges: q.ridges, pustules: q.pustules, pocks: q.pocks, horns: q.horns ?? 0, hornPct: q.hornPct ?? (q.hornLen ? q.hornLen / q.r : 0.6), curl: q.curl, detail: q.detail, seed: q.seed } });
@@ -7030,7 +7519,7 @@ function dislodgeClick(hit) {
   const across = alongV ? F.u : F.v, hAcross = alongV ? F.hu : F.hv;
   dl.hinge = { axis: (alongV ? F.v : F.u).clone(), len: 2 * (alongV ? F.hv : F.hu), edge: F.c.clone().addScaledVector(across, sg * hAcross), free: across.clone().multiplyScalar(-sg), w: 2 * hAcross };
   $('dl-ctl').hidden = $('dl-done').hidden = false;
-  $('dl-note').textContent = `${dl.panel.name} swings from that edge. Set how far it opens and how the growth spills out, then Done. Click another edge to hinge it there instead.`;
+  $('dl-note').textContent = `${dl.panel.name} swings from that edge. Click another edge to change it.`;
   dislodgeApply();
 }
 function dislodgeApply() {
@@ -7084,7 +7573,7 @@ function bindDislodge() {
 /** Turn a part into a growth (its own mesh stays: its room is the ellipsoid that fits it). Starts as an outline too. */
 function makeGrower(m) {
   pushUndo(); m.userData.part.grower = { ...GROW_DEFAULT, kind: 'shape', seed: (Math.random() * 2 ** 31) | 0, draft: true }; styleDraft(m, true);
-  afterHierarchyChange(); toast(`${m.name} is a growth, as an outline for now: put it in place, then Grow it to push the parts round it aside.`, 'ok');
+  afterHierarchyChange(); toast(`${m.name} is a growth, as an outline for now.`, 'ok');
 }
 /** The outline's mesh: a plain ball, cheap to remake as it's sized. */
 function draftGeom(r) { const g = new THREE.IcosahedronGeometry(r * 0.85, 3); g.deleteAttribute('normal'); g.deleteAttribute('uv'); return g; }
@@ -7295,7 +7784,7 @@ function chainAnchors(order, prevC = null) {
 /** Ooze joining these growths and bursts (two or more). */
 function connectWithOoze(ms) {
   const spots = growthSpots(ms);
-  if (spots.length < 2) { toast('Pick two or more growths or parts with bursts on them (Ctrl-click), then Connect with ooze.', 'bad'); return; }
+  if (spots.length < 2) { toast('Pick two or more growths or parts with bursts on them (Ctrl+click), then Connect with ooze.', 'bad'); return; }
   startOoze(); oz.anchors = chainAnchors(chainSpots(spots)); oz.links = chainLinks(oz.anchors.length); oz.cur = oz.anchors.length - 1;
   if (+$('oz-sag').value > 10) $('oz-sag').value = 10;               // strands between growths across a plate hang less, or they'd sag into it
   ozSync(); oozeRedo();
@@ -7315,7 +7804,7 @@ function oozeJoinGrowths() {
 
 // ---- scattering parts over a face
 /*
- * The same placing as a relief (click a face; carry on round corners; Shift-click faces in or out), but what goes on
+ * The same placing as a relief (click a face; carry on round corners; Shift+click faces in or out), but what goes on
  * it is copies of other parts: skulls on a shield, rivets on a plate. Each copy stands straight out of the surface
  * where it lands (or leans a little), sits its base just into it, is turned at random or lined up, sized at random
  * in a range, kept clear of its neighbours and inside the face's edges. Copies share their part's mesh, and are fixed
@@ -7455,7 +7944,7 @@ async function bakeInto(t, items, mode) {
   for (const m of items) { if (selection.includes(m)) selection = selection.filter(x => x !== m); m.parent.remove(m); }
   refreshPaint(t); afterHierarchyChange(); select(t);
   const cutN = mode === 'cut' ? r.cut : items.length, skipped = mode === 'cut' ? items.length - r.cut : r.unmerged;
-  toast(`${mode === 'add' ? 'Merged' : 'Cut'} ${cutN} piece${cutN === 1 ? '' : 's'} ${mode === 'add' ? 'into' : 'into'} ${t.name}: it's one mesh now${hadPaint ? ' (its brushed paint is cleared, as the mesh changed)' : ''}.` +
+  toast(`${mode === 'add' ? 'Merged' : 'Cut'} ${cutN} piece${cutN === 1 ? '' : 's'} ${mode === 'add' ? 'into' : 'into'} ${t.name}.` +
     (skipped > 0 ? ` ${skipped} ${mode === 'add' ? "weren't closed solids, so they're joined on as they are" : "weren't closed solids, so they couldn't be cut and were left out"}.` : '') + ' Undo puts it all back.', skipped > 0 ? 'bad' : 'ok');
 }
 /**
@@ -7501,7 +7990,7 @@ async function applyReliefPlace() {
   let src = info.flat, sc = k;
   if (rep !== 'once' || trim || unfold) {
     const p0 = info.params;
-    if (!p0) { toast('This relief was made in an earlier session, so it can only go on once, on one face: make it again from the picture to repeat, trim or fold it.', 'bad'); me.rep = 'once'; $('rp-trim').checked = false; $('rp-corners').checked = false; syncRpRows(); rpRegion(); return applyReliefPlace(); }
+    if (!p0) { toast('This relief was made in an earlier session, so it can only go on once, on one face.', 'bad'); me.rep = 'once'; $('rp-trim').checked = false; $('rp-corners').checked = false; syncRpRows(); rpRegion(); return applyReliefPlace(); }
     else {
       const pw = p0.width * k, ph = p0.width * p0.h / p0.w * k, gap = Math.max(-0.9 * Math.min(pw, ph), +$('rp-gap').value || 0), px = pw + gap, py = ph + gap;
       const face = me.face ? (unfold && me.domFill ? faceTris2D(me.off, spin, me.domFill, me.uvFill) : faceTris2D(me.off, spin)) : null;
@@ -7540,12 +8029,12 @@ async function applyReliefPlace() {
       }
       src = me.cache; sc = 1;
       rpStatus(`${me.cacheN} cop${me.cacheN === 1 ? 'y' : 'ies'}${trim ? ', trimmed to the face' : ''} · ${(src.index.count / 3 / 1000).toFixed(0)}k triangles` +
-        (me.unfoldFailed ? ' · these faces won\'t unfold flat (too curved or too much detail), so it\'s laid on seen straight on: lower "Up to", or Shift-click faces out' : unfold ? ' · unfolded round the corners' : ''));
+        (me.unfoldFailed ? ' · these faces won\'t unfold flat (too curved or too much detail), so it\'s laid on seen straight on: lower "Up to", or Shift+click faces out' : unfold ? ' · unfolded round the corners' : ''));
     }
   } else rpStatus('');
   t.updateMatrixWorld(true);
   const pos = src.attributes.position, idx = src.index, n = pos.count, out = new Float32Array(n * 3);
-  src.computeBoundingBox(); const bb = src.boundingBox;
+  src.computeBoundingBox(); const bb = src.boundingBox, hk = Math.max(0.05, +$('rp-thick').value || bb.max.z) / Math.max(1e-6, bb.max.z);
   const R = Math.hypot(bb.max.x - bb.min.x, bb.max.y - bb.min.y) * sc * 0.5 + Math.hypot(...me.off) + 2;
   const rc = new THREE.Raycaster(); rc.firstHitOnly = true; rc.far = 3 * R;
   const inv = t.matrixWorld.clone().invert(), v = V(), base = V(), w = V();
@@ -7553,7 +8042,7 @@ async function applyReliefPlace() {
   // the back of the relief is z = 0; every corner at the same spot on the back lands on the same point of the surface
   const memo = new Map();
   for (let i = 0; i < n; i++) {
-    v.fromBufferAttribute(pos, i); const x = v.x * sc, y = v.y * sc, z = v.z;            // size is across; the height stays
+    v.fromBufferAttribute(pos, i); const x = v.x * sc, y = v.y * sc, z = v.z * hk;        // size is across, Height is how far it stands off
     base.copy(C).addScaledVector(X, x).addScaledVector(Y, y);
     if (unfold) {                                                   // laid flat round the corners: back onto the faces
       const key = x + ',' + y; let q = memo.get(key);
@@ -7572,7 +8061,7 @@ async function applyReliefPlace() {
           const c = t.geometry.boundsTree.closestPointToPoint(base.clone().applyMatrix4(inv));
           if (c && c.distance < 0.05) hh = { point: c.point.clone().applyMatrix4(t.matrixWorld), faceIndex: c.faceIndex };
         }
-        if (hh) { const fn = smoothNormalAt(t, hh); if (fn.dot(N) < 0) fn.negate(); q = [hh.point.clone(), fn]; }
+        if (hh) { const fn = me.face?.kind === 'flat' ? N.clone() : smoothNormalAt(t, hh); if (fn.dot(N) < 0) fn.negate(); q = [hh.point.clone(), fn]; }   // on a flat face it stands straight up to its edges
         else { missed++; q = [base.clone(), N.clone()]; }
         memo.set(key, q);
       }
@@ -7586,10 +8075,11 @@ async function applyReliefPlace() {
   detach(m); t.add(m); m.position.set(0, 0, 0); m.quaternion.identity(); m.scale.set(1, 1, 1);
   m.geometry = g; const pt = m.userData.part; pt.geomKey = THREE.MathUtils.generateUUID(); pt.topo = null; pt.tris = idx.count / 3;
   afterHierarchyChange();
-  if (missed && !(unfold && trim)) toast(unfold ? `${missed} spots ran past the outlined faces and carry on flat there. Trim to the faces' edges, raise "Up to", or Shift-click more faces in.` : `${missed} spots ran off the edge of ${t.name} and stayed flat there. Make it smaller, move it in, or Trim to the face's edges.`, 'bad');
+  if (missed && !(unfold && trim)) toast(unfold ? `${missed} spots ran past the outlined faces and carry on flat there. Trim to the faces' edges, raise "Up to", or Shift+click more faces in.` : `${missed} spots ran off the edge of ${t.name} and stayed flat there. Make it smaller, move it in, or Trim to the face's edges.`, 'bad');
 }
 function bindRelief() {
   $('rl-file').addEventListener('click', () => $('rl-input').click());
+  $('rl-pattern').addEventListener('change', e => { if (e.target.value) reliefPattern(e.target.value); });
   $('rl-input').addEventListener('change', e => { const f = e.target.files[0]; e.target.value = ''; if (f) reliefPicture(f, f.name); });
   $('rl-close').addEventListener('click', closeRelief); $('rl-cancel').addEventListener('click', closeRelief);
   document.querySelectorAll('#rl-mode button').forEach(b => b.addEventListener('click', () => { rl.mode = b.dataset.v; syncReliefSegs(); reliefPreview(); }));
@@ -7603,7 +8093,7 @@ function bindRelief() {
   const re = () => reliefReplace();
   $('rp-spin').addEventListener('input', () => { $('rp-spin-n').value = $('rp-spin').value; re(); });
   $('rp-spin-n').addEventListener('change', () => { $('rp-spin').value = $('rp-spin-n').value; re(); });
-  ['rp-size', 'rp-sink'].forEach(id => $(id).addEventListener('change', re)); $('rp-wrap').addEventListener('change', re);
+  ['rp-size', 'rp-thick', 'rp-sink'].forEach(id => $(id).addEventListener('change', re)); $('rp-wrap').addEventListener('change', re);
   for (const ax of ['x', 'y']) {
     const sl = $('rp-' + ax), nb = $('rp-' + ax + '-n'), set = v => { if (!rp) return; const o = [...rp.off]; o[ax === 'x' ? 0 : 1] = v; setRpOff(...o); re(); };
     sl.addEventListener('input', () => set(+sl.value)); nb.addEventListener('change', () => set(+nb.value || 0));
@@ -7628,10 +8118,10 @@ function bindRelief() {
     for (const k of kids) k.userData.part.owner = { part: t.uuid, mod: mod.id };
     const editing = !!rp.mod; pushUndo(rp.before); endReliefPlace(true); select(t); evalStack(t);
     const what = kind === 'scatter' ? `${kids.length} cop${kids.length === 1 ? 'y' : 'ies'}` : kids[0].name;
-    toast(`${editing ? 'Changed' : 'Added'} ${what} on ${t.name} as a ${MOD_NAMES[kind]} modifier (${{ join: 'separate parts', merge: 'merged in', cut: 'cut in' }[mode]}): turn it off, change it or Apply it in Properties › Modifiers.`, 'ok'); };
+    toast(`${editing ? 'Changed' : 'Added'} ${what} on ${t.name} as a ${MOD_NAMES[kind]} modifier (${{ join: 'separate parts', merge: 'merged in', cut: 'cut in' }[mode]}).`, 'ok'); };
   $('rp-done').addEventListener('click', () => { if (!rp?.target || rp.running) return;
     const what = rp.kind === 'scatter' ? `these ${rp.copies.length} copies` : rp.m.name;
-    $('rp-bake-q').textContent = `How should ${what} go on ${rp.target.name}? As separate parts fixed to it, merged into its mesh, or cut into it (as deep as they sink in). It's a modifier either way: you can switch, turn it off or apply it later.`;
+    $('rp-bake-q').textContent = `How should ${what} go on ${rp.target.name}?`;
     $('rp-merge').textContent = `Merge into ${rp.target.name}`; $('rp-cut').textContent = `Cut into ${rp.target.name}`;
     $('rp-btns').hidden = true; $('rp-bake').hidden = false; });
   $('rp-keep').addEventListener('click', () => finish('keep'));
@@ -7888,6 +8378,204 @@ function orgTagWidth(text) { const g = document.createElement('canvas').getConte
 function clearOrgTags() { while (org.tags.children.length) { const m = org.tags.children.pop(); m.geometry?.dispose(); m.material?.map?.dispose(); m.material?.dispose(); } }
 const ztoGround = list => { const b = sceneBox(list); if (!b.isEmpty()) list.forEach(m => applyWorld(m, Tr(V(0, 0, -b.min.z)))); };
 const shiftAll = (list, d) => list.forEach(m => applyWorld(m, Tr(d)));
+// ---------------------------------------------------------------------------
+// Groups on the bench: named areas on the mat holding a set of parts (a step of the instructions, a model, a kind of
+// part). Each is drawn as a faint box with its name on a tag just outside its top edge, so the name never covers a
+// part. Drag the tag to move the group (its parts come with it), drag a corner to size the box, double-click the tag
+// (or use the Groups tab) to rename it. Kept with the project and in undo.
+// ---------------------------------------------------------------------------
+let bgroups = [];                 // { id, name, color, x0, y0, x1, y1, members: [uuid], dashed, parent, kind, hideName }
+let bgActive = null, bgDrag = null, bgHover = null;
+const bgView = { boxes: true, names: true };
+const bgLayer = new THREE.Group(); scene.add(bgLayer);
+const bgFx = new THREE.Group(); scene.add(bgFx);          // a part lit up from the Groups tab
+const bgTagCache = new Map();
+const bgById = id => bgroups.find(g => g.id === id) || null;
+function bgNew(name, box, members, opt = {}) {
+  const g = { id: 'g' + Math.random().toString(36).slice(2, 9), name, color: opt.color || ZONE_COLORS[bgroups.length % ZONE_COLORS.length], x0: box.min.x, y0: box.min.y, x1: box.max.x, y1: box.max.y,
+    members: [...new Set(members.map(m => m.uuid || m))], dashed: !!opt.dashed, parent: opt.parent || null, kind: opt.kind || '', hideName: !!opt.hideName };
+  bgroups.push(g); return g;
+}
+function bgMembers(g) { return g.members.map(partById).filter(m => m && isVisibleChain(m)); }
+/** Which group a part is in (the innermost: an alternates box inside a model's). */
+function bgOf(m) { const gs = bgroups.filter(g => g.members.includes(m.uuid)); return gs.find(g => g.parent) || gs[0] || null; }
+function bgTag(g) {
+  const key = g.name + '|' + g.color + '|' + (g.id === bgActive);
+  let c = bgTagCache.get(g.id); if (c && c.key === key) return c;
+  if (c) { c.tex.dispose(); }
+  const cv = document.createElement('canvas'), x = cv.getContext('2d'), fs = 56; x.font = `700 ${fs}px "Barlow Condensed", system-ui, sans-serif`;
+  cv.width = Math.ceil(x.measureText(g.name).width + fs * 0.9); cv.height = Math.round(fs * 1.35);
+  x.fillStyle = g.id === bgActive ? g.color : 'rgba(20,24,28,.88)'; x.beginPath(); x.roundRect?.(0, 0, cv.width, cv.height, 12); if (!x.roundRect) x.rect(0, 0, cv.width, cv.height); x.fill();
+  x.strokeStyle = g.color; x.lineWidth = 6; x.beginPath(); x.roundRect?.(3, 3, cv.width - 6, cv.height - 6, 10); if (!x.roundRect) x.rect(3, 3, cv.width - 6, cv.height - 6); x.stroke();
+  x.font = `700 ${fs}px "Barlow Condensed", system-ui, sans-serif`; x.fillStyle = g.id === bgActive ? '#15191d' : '#ece6d8'; x.textBaseline = 'middle'; x.fillText(g.name, fs * 0.45, cv.height / 2 + 2);
+  const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = 8;
+  c = { key, tex, aspect: cv.width / cv.height }; bgTagCache.set(g.id, c); return c;
+}
+const BG_TAG_H = 4.6;
+function bgDraw() {
+  while (bgLayer.children.length) { const o = bgLayer.children.pop(); o.geometry?.dispose(); if (o.material && !o.material.map) o.material.dispose(); else o.material?.dispose(); }
+  const live = new Set(liveParts().map(m => m.uuid));
+  for (const g of bgroups) g.members = g.members.filter(u => live.has(u));
+  for (const id of [...bgTagCache.keys()]) if (!bgById(id)) { bgTagCache.get(id).tex.dispose(); bgTagCache.delete(id); }
+  const noPick = o => { o.raycast = () => {}; return o; };
+  for (const g of bgroups) {
+    const on = g.id === bgActive, hov = g.id === bgHover, w = g.x1 - g.x0, h = g.y1 - g.y0, r = Math.max(0.1, Math.min(3, w / 4, h / 4));
+    if (bgView.boxes || on) {
+      const sh = new THREE.Shape();
+      sh.moveTo(g.x0 + r, g.y0); sh.lineTo(g.x1 - r, g.y0); sh.quadraticCurveTo(g.x1, g.y0, g.x1, g.y0 + r); sh.lineTo(g.x1, g.y1 - r); sh.quadraticCurveTo(g.x1, g.y1, g.x1 - r, g.y1);
+      sh.lineTo(g.x0 + r, g.y1); sh.quadraticCurveTo(g.x0, g.y1, g.x0, g.y1 - r); sh.lineTo(g.x0, g.y0 + r); sh.quadraticCurveTo(g.x0, g.y0, g.x0 + r, g.y0);
+      // the fill sits on the mat under the parts and never dims them (drawn first, depth-tested, no depth of its own)
+      if (!g.dashed) { const f = new THREE.Mesh(new THREE.ShapeGeometry(sh, 4), new THREE.MeshBasicMaterial({ color: g.color, transparent: true, opacity: on ? 0.1 : hov ? 0.08 : 0.045, depthWrite: false }));
+        f.position.z = 0.02; f.renderOrder = -2; bgLayer.add(noPick(f)); }
+      const pts = sh.getPoints(4).map(p => V(p.x, p.y, 0.05)), geo = new THREE.BufferGeometry().setFromPoints([...pts, pts[0]]);
+      const line = new THREE.Line(geo, g.dashed ? new THREE.LineDashedMaterial({ color: g.color, dashSize: 2, gapSize: 1.5, transparent: true, opacity: 0.9 }) : new THREE.LineBasicMaterial({ color: g.color, transparent: true, opacity: on ? 1 : 0.8 }));
+      if (g.dashed) line.computeLineDistances(); line.renderOrder = -1; bgLayer.add(noPick(line));
+    }
+    // the name tag, outside the box above its top-left corner, so it never covers a part
+    if ((bgView.names && !g.hideName) || on) {
+      const t = bgTag(g), tw = BG_TAG_H * t.aspect, m = new THREE.Mesh(new THREE.PlaneGeometry(tw, BG_TAG_H), new THREE.MeshBasicMaterial({ map: t.tex, transparent: true, depthWrite: false }));
+      m.position.set(g.x0 + tw / 2, g.y1 + 0.8 + BG_TAG_H / 2, 0.06); m.renderOrder = 3; m.userData.bg = { id: g.id, role: 'move' }; bgLayer.add(m);
+    }
+    // the active group: a handle on each corner to size its box
+    if (on) for (const [role, x, y] of [['sw', g.x0, g.y0], ['se', g.x1, g.y0], ['nw', g.x0, g.y1], ['ne', g.x1, g.y1]]) {
+      const s = Math.max(1.6, Math.min(3, Math.min(w, h) / 6)), m = new THREE.Mesh(new THREE.PlaneGeometry(s, s), new THREE.MeshBasicMaterial({ color: g.color, depthWrite: false, depthTest: false }));
+      m.position.set(x, y, 0.08); m.renderOrder = 4; m.userData.bg = { id: g.id, role }; bgLayer.add(m);
+    }
+  }
+}
+/** The box round a set of parts, with a little room. */
+function bgBoxOf(ms, pad = 3) { const b = sceneBox(ms); if (b.isEmpty()) return null; return new THREE.Box3(V(b.min.x - pad, b.min.y - pad, 0), V(b.max.x + pad, b.max.y + pad, 0)); }
+function bgRay(e) { const r = renderer.domElement.getBoundingClientRect(), rc = new THREE.Raycaster(); rc.setFromCamera(new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), camera); return rc; }
+function bgHit(e) {
+  const rc = bgRay(e), h = rc.intersectObjects(bgLayer.children.filter(o => o.userData.bg), false)[0]; if (!h) return null;
+  const pt = rc.intersectObjects(liveParts().filter(p => p.visible && isVisibleChain(p)), false)[0];
+  if (pt && pt.distance < h.distance - 0.5 && h.object.userData.bg.role === 'move') return null;      // a part in front of the tag takes the click
+  return { g: bgById(h.object.userData.bg.id), role: h.object.userData.bg.role };
+}
+function bgMatPoint(e) { const p = V(); return bgRay(e).ray.intersectPlane(new THREE.Plane(V(0, 0, 1), 0), p) ? p : null; }
+/** Move a group (its parts, and the groups inside it) by d (x, y). */
+function bgShift(g, dx, dy) {
+  const inner = bgroups.filter(o => o.parent === g.id), moved = new Set();
+  for (const o of [g, ...inner]) { o.x0 += dx; o.x1 += dx; o.y0 += dy; o.y1 += dy; }
+  for (const o of [g, ...inner]) for (const m of bgMembers(o)) { const r = rootOf(m); if (moved.has(r)) continue; moved.add(r); applyWorld(r, Tr(V(dx, dy, 0))); }
+}
+function bgActivate(id) { bgActive = id; bgDraw(); renderGroups(); }
+const bgCanDrag = e => e.button === 0 && !(e.ctrlKey || e.metaKey || e.shiftKey) && ['select', 'move', 'rotate'].includes(tool) && !placingSpot() && !rp && !marr.picking;
+renderer.domElement.addEventListener('pointerdown', e => {
+  if (!bgroups.length || !bgCanDrag(e)) return; const h = bgHit(e); if (!h?.g) return;
+  e.stopImmediatePropagation(); orbit.enabled = false; renderer.domElement.setPointerCapture(e.pointerId);
+  const g = h.g; bgDrag = { g, role: h.role, x: e.clientX, y: e.clientY, p0: bgMatPoint(e), box: [g.x0, g.y0, g.x1, g.y1], moved: false, snap: snapshot() };
+}, { capture: true });
+renderer.domElement.addEventListener('pointermove', e => {
+  if (!bgDrag) {                                       // the tag under the pointer lights its group
+    if (!bgroups.length || e.buttons) return; const h = bgHit(e), id = h?.g?.id || null;
+    if (id !== bgHover) { bgHover = id; renderer.domElement.style.cursor = id ? 'grab' : ''; bgDraw(); } return;
+  }
+  const d = bgDrag; if (!d.moved && Math.hypot(e.clientX - d.x, e.clientY - d.y) < 4) return;
+  d.moved = true; const p = bgMatPoint(e); if (!p || !d.p0) return;
+  const dx = p.x - d.p0.x, dy = p.y - d.p0.y, g = d.g, [a0, b0, a1, b1] = d.box, MIN = 6;
+  if (d.role === 'move') bgShift(g, a0 + dx - g.x0, b0 + dy - g.y0);
+  else {
+    if (d.role.includes('w')) g.x0 = Math.min(a0 + dx, g.x1 - MIN); if (d.role.includes('e')) g.x1 = Math.max(a1 + dx, g.x0 + MIN);
+    if (d.role.includes('s')) g.y0 = Math.min(b0 + dy, g.y1 - MIN); if (d.role.includes('n')) g.y1 = Math.max(b1 + dy, g.y0 + MIN);
+  }
+  bgDraw();
+}, { capture: true });
+renderer.domElement.addEventListener('pointerup', e => {
+  if (!bgDrag) return;
+  e.stopImmediatePropagation(); down = null; orbit.enabled = true;
+  const d = bgDrag; bgDrag = null;
+  if (d.moved) { pushUndo(d.snap); markDirty(); scene.updateMatrixWorld(true); renderGroups(); }
+  else bgActivate(d.g.id);
+}, { capture: true });
+renderer.domElement.addEventListener('dblclick', e => {
+  if (!bgroups.length) return; const h = bgHit(e); if (!h?.g) return;
+  e.stopImmediatePropagation(); bgActivate(h.g.id); showDockTab('tab-groups');
+  const inp = document.querySelector(`#grp-list [data-gid="${h.g.id}"] .grp-name`); inp?.focus(); inp?.select();
+}, { capture: true });
+/** Fit a group's box round its parts again. */
+function bgFit(g) { const b = bgBoxOf(bgMembers(g)); if (!b) return; g.x0 = b.min.x; g.y0 = b.min.y; g.x1 = b.max.x; g.y1 = b.max.y; }
+/** Lay a group's parts out in rows inside its box (as wide as the box), and the box round them. */
+function bgPack(g) {
+  const roots = [...new Set(bgMembers(g).map(rootOf))], gap = 4; let x = g.x0 + 3, y = g.y1 - 3, rowH = 0;
+  for (const r of roots) { const b = sceneBox(subtreeParts(r)), s = b.getSize(V());
+    if (x > g.x0 + 3 && x + s.x > g.x1 - 3) { x = g.x0 + 3; y -= rowH + gap; rowH = 0; }
+    applyWorld(r, Tr(V(x - b.min.x, y - b.max.y, -b.min.z))); x += s.x + gap; rowH = Math.max(rowH, s.y); }
+  const b = bgBoxOf(roots.flatMap(subtreeParts)); if (b) { g.y0 = Math.min(g.y0, b.min.y); g.x1 = Math.max(g.x1, b.max.x); }
+}
+/** Light a part up (from the Groups tab), the way the part finder shows it: a bright see-through copy over it. */
+function bgLight(m) {
+  while (bgFx.children.length) { const o = bgFx.children.pop(); o.material?.dispose(); }
+  if (!m) return; m.updateMatrixWorld(true);
+  const o = new THREE.Mesh(m.geometry, new THREE.MeshBasicMaterial({ color: bgOf(m)?.color || '#ffd35a', transparent: true, opacity: 0.45, depthTest: false, depthWrite: false }));
+  o.matrixAutoUpdate = false; o.matrix.copy(m.matrixWorld); o.renderOrder = 10; o.raycast = () => {}; bgFx.add(o);
+}
+/** What the booklet says about a part: its number and step, if it was matched. */
+function bgBookInfo(m) {
+  const it = (bk.items || []).find(i => !i.sprue && (i.part === m.uuid || i.pair?.includes(m.uuid))); if (!it) return '';
+  return [it.n ? '#' + it.txt : '', it.step >= 0 ? 'step ' + (it.stepLabel || it.step + 1) : ''].filter(Boolean).join(' · ');
+}
+/** The Groups tab: each group, its parts with pictures, and a big picture of the part you point at or select. */
+function renderGroups() {
+  const list = $('grp-list'); if (!list) return;
+  $('grp-count').textContent = bgroups.length ? bgroups.length : '';
+  $('grp-boxes').checked = bgView.boxes; $('grp-names').checked = bgView.names;
+  list.innerHTML = '';
+  if (!bgroups.length) { list.innerHTML = '<p class="note">No groups yet. Select parts and press <b>New group from selection</b>.</p>'; grpPreview(selected); return; }
+  for (const g of bgroups) {
+    const box = document.createElement('div'); box.className = 'grp' + (g.id === bgActive ? ' on' : '') + (g.parent ? ' inner' : ''); box.dataset.gid = g.id;
+    const head = document.createElement('div'); head.className = 'grp-head';
+    const sw = document.createElement('button'); sw.type = 'button'; sw.className = 'grp-sw'; sw.style.background = g.color; sw.title = 'Change its colour';
+    sw.addEventListener('click', () => { const i = ZONE_COLORS.indexOf(g.color); g.color = ZONE_COLORS[(i + 1) % ZONE_COLORS.length]; bgDraw(); renderGroups(); markDirty(); });
+    const nm = document.createElement('input'); nm.className = 'grp-name'; nm.value = g.name; nm.title = 'Its name (shown on its tag on the mat)'; nm.setAttribute('aria-label', 'Group name');
+    nm.addEventListener('focus', () => { if (bgActive !== g.id) { bgActive = g.id; bgDraw(); box.classList.add('on'); } });
+    nm.addEventListener('change', () => { const v = nm.value.trim(); if (v && v !== g.name) { pushUndo(); g.name = v; bgDraw(); markDirty(); } else nm.value = g.name; });
+    nm.addEventListener('keydown', e => { if (e.key === 'Enter') nm.blur(); e.stopPropagation(); });
+    const n = document.createElement('span'); n.className = 'grp-n'; n.textContent = bgMembers(g).length;
+    const btn = (t, title, f) => { const b = document.createElement('button'); b.type = 'button'; b.className = 'icon-btn'; b.textContent = t; b.title = title; b.addEventListener('click', e => { e.stopPropagation(); f(); }); return b; };
+    head.append(sw, nm, n,
+      btn('◎', 'Select its parts', () => { selectMany(bgMembers(g)); bgActivate(g.id); }),
+      btn('⤢', 'Fit the box round its parts', () => { pushUndo(); bgFit(g); bgDraw(); markDirty(); }),
+      btn('▦', 'Lay its parts out in rows inside the box', () => { pushUndo(); bgPack(g); bgDraw(); markDirty(); }),
+      btn('+', 'Put the selected parts in this group (taken out of other groups)', () => { if (!selection.length) { toast('Select some parts first.'); return; } pushUndo(); const ids = selection.map(m => m.uuid); for (const o of bgroups) if (!o.parent || o.id !== g.id) o.members = o.members.filter(u => !ids.includes(u) || o === g); g.members = [...new Set([...g.members, ...ids])]; bgDraw(); renderGroups(); markDirty(); }),
+      btn('×', 'Remove the group (its parts stay where they are)', () => { pushUndo(); bgroups = bgroups.filter(o => o !== g && o.parent !== g.id); if (bgActive === g.id) bgActive = null; bgDraw(); renderGroups(); markDirty(); }));
+    head.addEventListener('click', e => { if (e.target === head || e.target === n) { bgActivate(bgActive === g.id ? null : g.id); } });
+    box.append(head);
+    const ul = document.createElement('div'); ul.className = 'grp-parts';
+    for (const m of bgMembers(g)) {
+      const row = document.createElement('button'); row.type = 'button'; row.className = 'grp-part' + (selection.includes(m) ? ' sel' : '');
+      const img = document.createElement('img'); img.alt = ''; img.loading = 'lazy'; img.src = partThumb(m.uuid);
+      const t = document.createElement('span'); t.className = 'grp-pn'; t.textContent = m.name;
+      const info = bgBookInfo(m); if (info) { const s = document.createElement('small'); s.textContent = info; t.append(document.createElement('br'), s); }
+      row.append(img, t); row.title = 'Click to select it; point at it to light it up on the bench';
+      row.addEventListener('click', e => select(m, e.ctrlKey || e.metaKey || e.shiftKey ? 'toggle' : 'replace'));
+      row.addEventListener('pointerenter', () => { bgLight(m); grpPreview(m); });
+      row.addEventListener('pointerleave', () => { bgLight(null); grpPreview(selected); });
+      ul.append(row);
+    }
+    box.append(ul); list.append(box);
+  }
+  grpPreview(selected);
+}
+/** The big picture at the top of the Groups tab: the part pointed at in the list, or the one selected. */
+function grpPreview(m) {
+  const pv = $('grp-preview'); if (!pv) return;
+  if (!m || !m.parent) { pv.hidden = true; return; }
+  pv.hidden = false; pv.querySelector('img').src = partThumb(m.uuid);
+  const g = bgOf(m), info = bgBookInfo(m);
+  pv.querySelector('b').textContent = m.name; pv.querySelector('small').textContent = [g ? 'in ' + g.name : 'in no group', info].filter(Boolean).join(' · ');
+}
+function bindGroups() {
+  $('grp-boxes').addEventListener('change', e => { bgView.boxes = e.target.checked; bgDraw(); });
+  $('grp-names').addEventListener('change', e => { bgView.names = e.target.checked; bgDraw(); });
+  $('grp-new').addEventListener('click', () => {
+    const ms = selectionRoots(); if (!ms.length) { toast('Select the parts to group first.'); return; }
+    pushUndo(); const ids = ms.flatMap(subtreeParts).map(m => m.uuid); for (const o of bgroups) o.members = o.members.filter(u => !ids.includes(u));
+    const g = bgNew(`Group ${bgroups.length + 1}`, bgBoxOf(ms.flatMap(subtreeParts)), ids); bgActive = g.id; bgDraw(); renderGroups(); showDockTab('tab-groups'); markDirty();
+    const inp = document.querySelector(`#grp-list [data-gid="${g.id}"] .grp-name`); inp?.focus(); inp?.select();
+  });
+  $('grp-clear').addEventListener('click', () => { if (!bgroups.length) return; pushUndo(); bgroups = []; bgActive = null; bgDraw(); renderGroups(); markDirty(); toast('Removed every group (the parts stay where they are).'); });
+}
 /** Turn a part about point c so direction `from` points along `to`. */
 function turnAbout(m, c, from, to) { const q = new THREE.Quaternion().setFromUnitVectors(from.clone().normalize(), to.clone().normalize()), R = new THREE.Matrix4().makeRotationFromQuaternion(q);
   applyWorld(m, Tr(c).multiply(R).multiply(Tr(c.clone().negate()))); }
@@ -8030,8 +8718,11 @@ function applyOrg() {
     for (const sl of S.slot.values()) sl.spot.how === 'flat' ? spotsFound++ : spotsBox++;
     s.S = S;
   }
-  // models in a grid, a few to a row (the shared parts last), each group's tag under it
-  let x = 0, y = 0, rowH = 0, inRow = 0, gi = 0; const gapG = 18, perRow = Math.max(1, Math.ceil(Math.sqrt(groups.length)));
+  // models in a grid, a few to a row (the shared parts last), each a group on the bench: a box round it, its name
+  // on a tag above the box (out of the parts' way), its spare alternates in a dashed box of their own inside it
+  const mine = new Set(org.rows.map(r => r.m.uuid)); bgroups = bgroups.filter(g => !g.members.some(u => mine.has(u))); bgActive = null;
+  const made = [], tagH = tags || zones ? BG_TAG_H + 1.5 : 0;
+  let x = 0, y = 0, rowH = 0, inRow = 0, gi = 0; const gapG = 14, perRow = Math.max(1, Math.ceil(Math.sqrt(groups.length)));
   for (const g of groups) {
     const ms = g.rows.map(r => r.m);
     if (how === 'exploded') {
@@ -8039,25 +8730,25 @@ function applyOrg() {
       if (S.body) { explodeSet(use, S, orient); const sp = g.rows.filter(r => r.spare); if (sp.length) { const b = sceneBox(use.map(r => r.m)); let y = b.max.y; for (const r of sp) { const pb = worldBox(r.m); applyWorld(r.m, Tr(V(b.max.x + 10 - pb.min.x, y - pb.max.y, b.min.z - pb.min.z))); y -= pb.max.y - pb.min.y + 4; } } }
       else packRows(g.rows);
       ztoGround(ms);
-    } else if (how === 'model' && g.key != null) { const r = layoutModel(g.rows); if (tags && r?.spareAt) g.spareTag = r.spareAt; }
+    } else if (how === 'model' && g.key != null) layoutModel(g.rows);
     else packRows(g.rows);
-    if (inRow >= perRow) { x = 0; y -= rowH + gapG + 12; rowH = 0; inRow = 0; }
-    const b = sceneBox(ms), tw = tags ? orgTagWidth(g.label) : 0, pad = Math.max(0, (tw - (b.max.x - b.min.x)) / 2);   // centred over a tag wider than it
-    const d = V(x + pad - b.min.x, y - b.max.y, 0); shiftAll(ms, d);
-    const b2 = sceneBox(ms), col = ZONE_COLORS[gi % ZONE_COLORS.length]; gi++;
-    if (tags) { orgTag(g.label, x, b2.min.y - 7, zones ? col : null); if (g.spareTag) orgTag('Alternates', g.spareTag.x + d.x, g.spareTag.y + d.y + 4, zones ? col : null); }
-    if (zones) {
-      // the group's area: round its parts and its tag, with a little room
-      const pad = 3, area = new THREE.Box3(V(Math.min(b2.min.x, x) - pad, b2.min.y - (tags ? 12 : 0) - pad, 0), V(Math.max(b2.max.x, x + tw) + pad, b2.max.y + (g.spareTag && tags ? 9 : 0) + pad, 0));
-      orgZone(area, col);
-      const sp = g.rows.filter(r => r.spare).map(r => r.m);                       // its spare alternates: dashed, inside it
-      if (sp.length) { const sb = sceneBox(sp); orgZone(new THREE.Box3(V(sb.min.x - 1.5, sb.min.y - 1.5, 0), V(sb.max.x + 1.5, sb.max.y + (tags && g.spareTag ? 8 : 1.5), 0)), col, true, 0); }
+    if (inRow >= perRow) { x = 0; y -= rowH + gapG; rowH = 0; inRow = 0; }
+    const b = sceneBox(ms), tw = tags ? orgTagWidth(g.label) * BG_TAG_H / 8 : 0, pad = 3;
+    const d = V(x + pad - b.min.x, y - tagH - pad - b.max.y, 0); shiftAll(ms, d);
+    const area = bgBoxOf(ms, pad); area.max.x = Math.max(area.max.x, area.min.x + tw);
+    const col = ZONE_COLORS[gi % ZONE_COLORS.length]; gi++;
+    if (tags || zones) {
+      const grp = bgNew(g.label, area, ms, { color: col, kind: 'org', hideName: !tags }); made.push(grp);
+      const sp = g.rows.filter(r => r.spare).map(r => r.m);
+      if (sp.length) { const sb = bgBoxOf(sp, 1.5); made.push(bgNew('Alternates', sb, sp, { color: col, kind: 'org', dashed: true, parent: grp.id, hideName: !tags })); }
     }
-    x = Math.max(b2.max.x, x + tw) + gapG; rowH = Math.max(rowH, b2.max.y - b2.min.y + 12); inRow++;
+    x = area.max.x + gapG; rowH = Math.max(rowH, area.max.y - area.min.y + tagH); inRow++;
   }
+  if (!zones) bgView.boxes = false; else bgView.boxes = true;
   // the whole layout centred on the mat
   const all = org.rows.map(r => r.m), c = sceneBox(all).getCenter(V()); shiftAll(all, V(-c.x, -c.y, 0));
-  org.tags.children.forEach(t => { t.position.x -= c.x; t.position.y -= c.y; });
+  for (const g of made) { g.x0 -= c.x; g.x1 -= c.x; g.y0 -= c.y; g.y1 -= c.y; }
+  bgDraw(); renderGroups();
   afterHierarchyChange(); fitMat(true); markDirty(); frame(sceneBox());
   const what = { exploded: 'an exploded view of each model', model: "each model's parts round its body", folder: 'grouped by kind' }[how];
   toast(`Laid out as ${what}.` + (stood ? ` Stood ${stood} bod${stood === 1 ? 'y' : 'ies'} up (feet down, facing the front).` : '') + (orient ? ` Turned ${turned} part${turned === 1 ? '' : 's'} to face where ${turned === 1 ? 'it joins' : 'they join'}` + (spotsFound + spotsBox ? ` (${spotsFound} spots found on the bodies${spotsBox ? `, ${spotsBox} guessed from their shape` : ''})` : '') + '.' : ''), 'ok');
@@ -8137,7 +8828,7 @@ async function buildSets() {
         }
         if (!step.length) continue;
         const r = await confirmStep({ title: `${s.label}: ${orgLabel(grp)}`, sum: `${byKind.findIndex(([k]) => k === grp) + 1} of ${byKind.length}`, joins: step, focus: body,
-          note: `${orgLabel(grp)} on ${[...onto].join(', ')}. ◀ ▶ tries each part's other guesses (or leaves it loose); the % says how close each one sits to the spot found for it. Click a name to look at it.` });
+          note: `${orgLabel(grp)} on ${[...onto].join(', ')}. ◀ ▶ for other guesses.` });
         if (r === 'undo') { restore(snap); afterHierarchyChange(); continue; }
         joins += step.filter(e => e.cur >= 0).length;
         if (r === 'stop') stop = true;
@@ -8152,7 +8843,7 @@ async function buildSets() {
   } finally {
     stepCardClose(); pushUndo(before); afterHierarchyChange(); markDirty(); $('og-apply').disabled = false; renderOrg(); $('orgcard').hidden = false;
   }
-  toast(`${stop ? 'Stopped. ' : ''}${joins} part${joins === 1 ? '' : 's'} joined${alts ? `, ${alts} more made alternates (Alternates tab)` : ''}. Ctrl+Z undoes the lot.`, joins ? 'ok' : 'bad');
+  toast(`${stop ? 'Stopped. ' : ''}${joins} part${joins === 1 ? '' : 's'} joined${alts ? `, ${alts} more made alternates (Alternates tab)` : ''}.`, joins ? 'ok' : 'bad');
 }
 function bindOrg() {
   $('menu-organize').addEventListener('click', openOrg);
@@ -8345,7 +9036,7 @@ async function openFolder(list, name) {
   } else {
     await makeKit(name, list, 0);
     renderFolder(); showDockTab('tab-files');
-    $('folder-note').textContent = `${folder.entries.length} files, ${fmtSize(total)} in all. Tick the ones you want, then Load selected. They'll be set out ${LOAD_MODE_WORDS[mode] || 'as you chose'}.`;
+    $('folder-note').textContent = `${folder.entries.length} files, ${fmtSize(total)} in all.`;
     toast(`Opened ${name}. Pick the files to load.`);
   }
   // later loads from the list are new picks: start them unticked
@@ -8484,7 +9175,7 @@ async function runAutorig(meshes, opts = {}) {
   if (ar.busy) return;
   if (meshes.length < 2) { toast('Link in place needs at least two loose parts on the bench.'); return; }
   if (looksStacked(meshes)) {
-    toast("These parts are piled on top of each other, each centred on the origin, so their positions don't say how they fit. Lay them out and snap them by hand.", 'bad');
+    toast("These parts are piled on top of each other, each centred on the origin, so their positions don't say how they fit.", 'bad');
     return;
   }
   ar.busy = true; ar.meshes = meshes; ar.root = null;
@@ -8515,7 +9206,7 @@ function openAutorig(opts = {}) {
     : `${opts.auto ? 'These files are already in their assembled places, so they kept their positions. ' : ''}Each part hangs off the neighbour it touches most. Change what anything hangs off, or make parts options of each other (heads, weapons that swap in the same spot): use the menus, or drag a part by its ⋮⋮ onto another part's name to attach it, or onto its right end to make it an option. Then build the rig.`;
   rowsFromPlan(); renderAutorigList();
   showRigPreview();
-  if (opts.auto && pairs.length) toast(`Found ${pairs.length} contact${pairs.length === 1 ? '' : 's'} between ${meshes.length} parts. Review them in Link in place.`, 'ok');
+  if (opts.auto && pairs.length) toast(`Found ${pairs.length} contact${pairs.length === 1 ? '' : 's'} between ${meshes.length} parts.`, 'ok');
 }
 /* The review is a tree the user can rearrange before anything is built: per part, what it connects to (and how),
    or which part it's an option of. ar.rows[k] = { parent: index | -1, how: 'joint' | 'plain', optionOf: index | -1, edge } */
@@ -8609,7 +9300,7 @@ function renderAutorigList() {
   ar.loopOn ||= new Set(); for (const q of [...ar.loopOn]) if (!loops.includes(q)) ar.loopOn.delete(q);
   if (loops.length) {
     const hd = document.createElement('div'); hd.className = 'ar-loops-h'; hd.textContent = 'Also connect (pistons, linkages)';
-    hd.title = 'These parts touch, but each part has only one parent, so the tree leaves the contact out. Tick it to pin them together as well: posing then moves the pistons to keep it connected.';
+    hd.title = 'Also pin these touching parts together';
     box.append(hd);
     for (const q of loops) {
       const lab = document.createElement('label'); lab.className = 'ar-loop';
@@ -8681,7 +9372,7 @@ function buildRig() {
   const base = meshes[rows.findIndex(r => r.parent < 0 && r.optionOf < 0)] || meshes[0];
   closeAutorig(); afterHierarchyChange(); select(base);
   if (warns.length) toast(warns[0], 'bad');
-  else toast(`Built the rig from ${base.name}: ${joints} joint${joints === 1 ? '' : 's'}${fixed ? `, ${fixed} fixed` : ''}${nOpt ? `, ${groups.size} set${groups.size === 1 ? '' : 's'} of alternates${groups.size > 1 ? 's' : ''}` : ''}${nLinks ? `, ${nLinks} extra pin${nLinks > 1 ? 's' : ''}` : ''}. Press P to pose.`, 'ok');
+  else toast(`Built the rig from ${base.name}.`, 'ok');
 }
 function bindAutorig() {
   $('ar-root').addEventListener('change', () => {
@@ -8742,6 +9433,175 @@ async function deliver(files, zipName) {
   }
   if (inViewer) { toast("Saving files isn't available in this view. Open the artifact in claude.ai to export.", 'bad'); return; }
   saveViaLink(blob, zipName);
+}
+// ---------------------------------------------------------------------------
+// Simplify: fewer triangles, detail kept (meshoptimizer's quadric simplifier, in simplify.js), for parts on the
+// bench or a batch of STL files straight from the computer.
+// ---------------------------------------------------------------------------
+const SP_PRESETS = { scan: { mode: 'tol', tol: 0.02, crease: 1 }, gentle: { mode: 'tol', tol: 0.01, crease: 1.5 }, strong: { mode: 'tol', tol: 0.05, crease: 1 }, small: { mode: 'tol', tol: 0.1, crease: 0.5 } };
+const sp = { files: [], done: [], map: null };
+function spOpts() {
+  const n = (id, d) => { const x = +$(id).value; return isFinite(x) && x >= 0 ? x : d; };
+  return { mode: $('sp-mode').value, tol: Math.max(0.001, n('sp-tol', 0.02)), pct: Math.min(100, Math.max(0.1, n('sp-pct', 25))), sizeMB: Math.max(0.05, n('sp-size', 12)), cap: n('sp-cap', 0),
+    creases: n('sp-crease', 1), lockBase: $('sp-base').checked, lockBorder: $('sp-border').checked, strict: $('sp-strict').checked, prune: $('sp-prune').checked, move: $('sp-move').checked };
+}
+function spSync() {
+  const mode = $('sp-mode').value, files = $('sp-what').value === 'files';
+  document.querySelectorAll('#spcard [data-for]').forEach(el => { const f = el.dataset.for; el.hidden = f === 'cap' ? mode === 'tol' : f !== mode; });
+  $('sp-pick').hidden = !files; $('sp-crease-v').textContent = $('sp-crease').value;
+  const targets = files ? sp.files.length : spTargets().length;
+  $('sp-go').textContent = files ? (sp.files.length ? `Simplify ${sp.files.length} file${sp.files.length === 1 ? '' : 's'} and save` : 'Choose files first') : `Simplify ${targets} part${targets === 1 ? '' : 's'}`;
+  $('sp-go').disabled = !targets;
+  $('sp-sum').textContent = files ? `${sp.files.length} file${sp.files.length === 1 ? '' : 's'}` : `${targets} part${targets === 1 ? '' : 's'}`;
+}
+function spTargets() {
+  const list = $('sp-what').value === 'all' ? liveParts().filter(m => isVisibleChain(m)) : selection.length ? selection : selected ? [selected] : [];
+  return list.filter(m => m.isMesh && m.geometry?.index && !m.userData.part?.grower);
+}
+function openSimplify() {
+  if (!selection.length && !selected && liveParts().length) $('sp-what').value = 'all';
+  if (!liveParts().length) $('sp-what').value = 'files';
+  spSync(); $('spcard').hidden = false;
+}
+function spClose() { spMap(false); $('spcard').hidden = true; }
+/** mm per unit of a part's own mesh (its scale on the bench). */
+const spUnit = m => { m.updateMatrixWorld(true); return Math.cbrt(Math.abs(m.matrixWorld.determinant())) || 1; };
+function spRow(name, before, after, dev, tol, note) {
+  const row = document.createElement('div'); row.className = 'sp-row' + (dev && tol && dev.p99 > tol * 1.05 ? ' bad' : ''); row.setAttribute('role', 'listitem');
+  const mb = t => (Simp.stlBytes(t) / 1e6).toFixed(t > 2e4 ? 1 : 2);
+  row.innerHTML = `<span class="nm"></span><span>${Math.round(before / 1000)}k → <b>${after < 1000 ? after : Math.round(after / 1000) + 'k'}</b> <small>${Math.round(100 * after / before)}%</small></span><span>${mb(before)} → <b>${mb(after)}</b> MB</span><span>${dev ? `<small>moved</small> ${dev.p99.toFixed(3)} <small>(max ${dev.max.toFixed(3)})</small>` : note || ''}</span>`;
+  row.querySelector('.nm').textContent = name; row.title = dev ? `99% of the surface moved less than ${dev.p99.toFixed(3)} mm; the most anywhere ${dev.max.toFixed(3)} mm; on average ${dev.mean.toFixed(4)} mm` : note || '';
+  return row;
+}
+async function spGo() {
+  const opt = spOpts(), list = $('sp-list'); list.innerHTML = ''; await Simp.ready;
+  const tol = opt.mode === 'tol' ? opt.tol : opt.cap;
+  if ($('sp-what').value === 'files') return spFiles(opt, tol);
+  const ms = spTargets(); if (!ms.length) return;
+  spMap(false); pushUndo(); lastOp = null; sp.done = [];
+  loading.show('Simplifying');
+  let i = 0, tb = 0, ta = 0;
+  try {
+    for (const m of ms) {
+      const pt = m.userData.part;
+      if (pt.mods?.length) { list.append(spRow(m.name, pt.tris, pt.tris, null, 0, 'has modifiers: apply them first')); continue; }
+      loading.set(i++ / ms.length, `${m.name}: ${Math.round(m.geometry.index.count / 3000)}k triangles…`); await nextFrame();
+      const g0 = m.geometry, mesh = { positions: g0.attributes.position.array instanceof Float32Array ? g0.attributes.position.array : new Float32Array(g0.attributes.position.array), indices: g0.index.array instanceof Uint32Array ? g0.index.array : Uint32Array.from(g0.index.array) };
+      const e = m.matrixWorld.elements, P = mesh.positions, zs = new Float32Array(P.length / 3); for (let k = 0; k < zs.length; k++) zs[k] = e[2] * P[3 * k] + e[6] * P[3 * k + 1] + e[10] * P[3 * k + 2] + e[14];
+      const unit = spUnit(m), r = Simp.simplifyChecked(mesh, opt, unit, zs), before = mesh.indices.length / 3;
+      const g = Simp.geometryOf(r); if (g0.attributes.normal) g.computeVertexNormals(); g.computeBoundingBox(); g.computeBoundsTree();
+      m.geometry = g; pt.geomKey = THREE.MathUtils.generateUUID(); pt.topo = null; pt.tris = r.tris; pt.paint = null; refreshPaint(m);
+      sp.done.push({ m, g0, tol: tol || r.dev.p99, full: null });
+      tb += before; ta += r.tris; list.append(spRow(m.name, before, r.tris, r.dev, tol));
+    }
+  } catch (err) { console.error(err); toast(`Couldn't simplify: ${err.message}`, 'bad'); }
+  finally { loading.hide(); }
+  afterHierarchyChange(); markDirty(); $('sp-mapl').hidden = !sp.done.length; $('sp-map').checked = false;
+  if (ta) toast(`${Math.round(tb / 1000)}k → ${Math.round(ta / 1000)}k triangles (${Math.round(100 * ta / tb)}%).`, 'ok');
+  spSync();
+}
+async function spFiles(opt, tol) {
+  const list = $('sp-list'), out = []; let tb = 0, ta = 0;
+  loading.show('Simplifying files');
+  try {
+    for (let i = 0; i < sp.files.length; i++) {
+      const f = sp.files[i]; loading.set(i / sp.files.length, `${f.name}…`); await nextFrame();
+      try {
+        const g = new STLLoader().parse(await f.arrayBuffer()), mesh = Simp.weldSoup(g.attributes.position.array); g.dispose();
+        const zs = new Float32Array(mesh.positions.length / 3); for (let k = 0; k < zs.length; k++) zs[k] = mesh.positions[3 * k + 2];
+        const r = Simp.simplifyChecked(mesh, opt, 1, zs), before = mesh.indices.length / 3, soup = new Float32Array(r.indices.length * 3);
+        for (let k = 0; k < r.indices.length; k++) soup.set(r.positions.subarray(3 * r.indices[k], 3 * r.indices[k] + 3), 3 * k);
+        out.push({ name: safe(f.name.replace(/\.stl$/i, '')) + '.stl', data: stlFromSoup(soup) });
+        tb += before; ta += r.tris; list.append(spRow(f.name, before, r.tris, r.dev, tol));
+      } catch (err) { console.error(err); list.append(spRow(f.name, 1, 1, null, 0, `couldn't read it: ${err.message}`)); }
+    }
+  } finally { loading.hide(); }
+  if (out.length) { await deliver(out, 'simplified.zip'); toast(`${out.length} file${out.length === 1 ? '' : 's'}: ${Math.round(tb / 1000)}k → ${Math.round(ta / 1000)}k triangles (${Math.round(100 * ta / tb)}%).`, 'ok'); }
+}
+/** The colour map: each simplified part's original surface coloured by how far the result moved from it. */
+/** How far each point moved, colour scale: navy (didn't move) through blue, cyan, green, yellow and orange to red (the top of the scale). */
+const SP_RAMP = ['#16204a', '#2552b8', '#1fa3d1', '#35c27a', '#b6d63a', '#f2c230', '#f07c22', '#d8302b'].map(c => new THREE.Color(c));
+function spColour(t, c) { t = Math.max(0, Math.min(1, t)) * (SP_RAMP.length - 1); const i = Math.min(SP_RAMP.length - 2, Math.floor(t)); return c.copy(SP_RAMP[i]).lerp(SP_RAMP[i + 1], t - i); }
+/** Every point of the original, how far it is from the simplified surface (mm). Worked out once, when the map is first shown. */
+function spDistances(d) {
+  if (d.full) return d.full;
+  const P = d.g0.attributes.position.array, n = P.length / 3, out = new Float32Array(n), bvh = d.m.geometry.boundsTree, v = new THREE.Vector3(), hit = {}, unit = spUnit(d.m);
+  for (let i = 0; i < n; i++) { v.fromArray(P, 3 * i); const h = bvh.closestPointToPoint(v, hit); out[i] = h ? h.distance * unit : 0; }
+  return (d.full = out);
+}
+/** A flat label on the mat. */
+function spLabel(text, x, y, h = 2.4) {
+  const c = document.createElement('canvas'), g = c.getContext('2d'), fs = 48; g.font = `600 ${fs}px "Barlow Condensed", system-ui, sans-serif`;
+  c.width = Math.ceil(g.measureText(text).width + fs * 0.6); c.height = Math.round(fs * 1.4);
+  g.fillStyle = 'rgba(20,24,28,.85)'; g.fillRect(0, 0, c.width, c.height); g.font = `600 ${fs}px "Barlow Condensed", system-ui, sans-serif`; g.fillStyle = '#ece6d8'; g.textBaseline = 'middle'; g.fillText(text, fs * 0.3, c.height / 2 + 2);
+  const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace; const w = h * c.width / c.height;
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false })); m.position.set(x + w / 2, y + h / 2, 0.05); m.raycast = () => {}; return m;
+}
+/**
+ * Side by side: beside each simplified part, a copy of its original coloured by how far the surface moved (navy:
+ * not at all, red: the top of the scale), and the simplified part with its triangles drawn on. Point at either for
+ * the distance there. The scale runs to the most it moved, or to twice the tolerance.
+ */
+function spMap(on) {
+  if (sp.map) { for (const o of sp.map.objs) { o.parent?.remove(o); o.traverse(c => { c.geometry?.dispose(); c.material?.map?.dispose(); c.material?.dispose(); }); } sp.map = null; }
+  $('sp-legend').hidden = true; $('sp-tip').hidden = true;
+  if (!on || !sp.done.length) return;
+  const ds = sp.done.filter(d => d.m.parent); if (!ds.length) return;
+  for (const d of ds) spDistances(d);
+  const byMax = $('sp-scale').value === 'max', most = Math.max(...ds.map(d => { let x = 0; for (const v of d.full) if (v > x) x = v; return x; })), top = Math.max(1e-4, byMax ? most : 2 * Math.max(...ds.map(d => d.tol)));
+  const objs = [], hot = [], c = new THREE.Color();
+  for (const d of ds) {
+    d.m.updateMatrixWorld(true);
+    const b = sceneBox([d.m]), w = b.max.x - b.min.x, off = -(w + Math.max(6, w * 0.25));
+    // the original, coloured, to the left
+    const g = new THREE.BufferGeometry(); g.setAttribute('position', d.g0.attributes.position); g.setIndex(d.g0.index);
+    const n = g.attributes.position.count, col = new Float32Array(n * 3); for (let k = 0; k < n; k++) { spColour(d.full[k] / top, c); col[3 * k] = c.r; col[3 * k + 1] = c.g; col[3 * k + 2] = c.b; }
+    g.setAttribute('color', new THREE.BufferAttribute(col, 3)); g.computeVertexNormals(); g.boundsTree = d.g0.boundsTree;
+    const orig = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.75, metalness: 0 })); orig.matrixAutoUpdate = false; orig.matrix.copy(new THREE.Matrix4().makeTranslation(off, 0, 0).multiply(d.m.matrixWorld)); orig.matrixWorldNeedsUpdate = true;
+    orig.userData.sp = { d, kind: 'orig' }; scene.add(orig); objs.push(orig); hot.push(orig);
+    // the simplified part, its triangles drawn on
+    const wire = new THREE.LineSegments(new THREE.WireframeGeometry(d.m.geometry), new THREE.LineBasicMaterial({ color: '#f2e9d8', transparent: true, opacity: 0.35, depthTest: true }));
+    wire.matrixAutoUpdate = false; wire.matrix.copy(d.m.matrixWorld); wire.raycast = () => {}; scene.add(wire); objs.push(wire);
+    const t0 = d.g0.index ? d.g0.index.count / 3 : n / 3, t1 = d.m.geometry.index.count / 3, fmt = t => t >= 1000 ? Math.round(t / 1000) + 'k' : String(t);
+    const lh = Math.max(1, Math.min(3, w * 0.07)), l1 = spLabel(`Original · ${fmt(t0)} triangles`, b.min.x + off, b.max.y + lh * 0.6, lh), l2 = spLabel(`Simplified · ${fmt(t1)} triangles`, b.min.x, b.max.y + lh * 0.6, lh); scene.add(l1, l2); objs.push(l1, l2);
+  }
+  sp.map = { objs, hot, top };
+  // the legend: the scale in mm
+  const lg = $('sp-legend'); lg.hidden = false;
+  lg.querySelector('.sp-bar').style.background = `linear-gradient(90deg, ${SP_RAMP.map(x => '#' + x.getHexString()).join(', ')})`;
+  const ticks = [0, 0.25, 0.5, 0.75, 1].map(f => `<span style="left:${f * 100}%">${(top * f).toFixed(top < 0.1 ? 3 : 2)}</span>`).join('');
+  lg.querySelector('.sp-ticks').innerHTML = ticks;
+  lg.querySelector('.sp-cap').textContent = `How far the surface moved (mm).`;
+  { const fb = benchBox(); for (const o of objs) fb.union(new THREE.Box3().setFromObject(o)); frame(fb); }
+}
+/** Pointing at the coloured original or the simplified part: how far the surface moved there. */
+function spHover(e) {
+  if (!sp.map) return;
+  const tip = $('sp-tip'), rc = bgRay(e), h = rc.intersectObjects(sp.map.hot, false)[0];
+  let text = null;
+  if (h?.face) { const d = h.object.userData.sp.d, f = h.face, bc = new THREE.Vector3(); THREE.Triangle.getBarycoord(h.point.clone().applyMatrix4(h.object.matrixWorld.clone().invert()), V().fromBufferAttribute(h.object.geometry.attributes.position, f.a), V().fromBufferAttribute(h.object.geometry.attributes.position, f.b), V().fromBufferAttribute(h.object.geometry.attributes.position, f.c), bc);
+    const x = d.full[f.a] * bc.x + d.full[f.b] * bc.y + d.full[f.c] * bc.z; text = `Original: this spot moved <b>${x.toFixed(3)} mm</b>`; }
+  else {
+    const ds = sp.done.filter(d => d.m.parent), hp = rc.intersectObjects(ds.map(d => d.m), false)[0];
+    if (hp) { const d = ds.find(q => q.m === hp.object), inv = d.m.matrixWorld.clone().invert(), q = d.g0.boundsTree.closestPointToPoint(hp.point.clone().applyMatrix4(inv), {});
+      if (q) text = `Simplified: <b>${(q.distance * spUnit(d.m)).toFixed(3)} mm</b> from the original here`; }
+  }
+  if (!text) { tip.hidden = true; return; }
+  const r = renderer.domElement.getBoundingClientRect(); tip.innerHTML = text; tip.hidden = false; tip.style.left = (e.clientX - r.left + 14) + 'px'; tip.style.top = (e.clientY - r.top + 14) + 'px';
+}
+function bindSimplify() {
+  $('menu-simplify').addEventListener('click', openSimplify);
+  $('sp-close').addEventListener('click', spClose);
+  $('sp-preset').addEventListener('change', () => { const p = SP_PRESETS[$('sp-preset').value]; if (p) { $('sp-mode').value = p.mode; $('sp-tol').value = p.tol; $('sp-crease').value = p.crease; } spSync(); });
+  for (const id of ['sp-mode', 'sp-tol', 'sp-pct', 'sp-size', 'sp-cap', 'sp-crease', 'sp-base', 'sp-border', 'sp-strict', 'sp-prune', 'sp-move']) $(id).addEventListener('input', () => { if (id !== 'sp-mode') $('sp-preset').value = 'custom'; spSync(); });
+  $('sp-what').addEventListener('change', spSync);
+  $('sp-pick').addEventListener('click', () => $('sp-files').click());
+  $('sp-files').addEventListener('change', e => { sp.files = [...e.target.files].filter(f => /\.stl$/i.test(f.name)); e.target.value = ''; $('sp-list').innerHTML = ''; spSync(); });
+  $('sp-go').addEventListener('click', () => spGo().catch(err => { console.error(err); toast(`Couldn't simplify: ${err.message}`, 'bad'); }));
+  $('sp-map').addEventListener('change', e => spMap(e.target.checked));
+  $('sp-scale').addEventListener('change', () => { if ($('sp-map').checked) spMap(true); });
+  renderer.domElement.addEventListener('pointermove', e => { if (sp.map && !e.buttons) spHover(e); });
+  renderer.domElement.addEventListener('pointerleave', () => { $('sp-tip').hidden = true; });
 }
 function saveViaLink(blob, name) {
   const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.append(a); a.click();
@@ -8826,6 +9686,13 @@ async function oneSTLRaw(ms) {
     if (r) pnote = (r.pockets ? `Filled ${pocketSummary(r).replace(/^\d+ sealed/, m => m.toLowerCase())}.` : 'No sealed pockets to fill.') + ' ';
   }
   if (!$('exp-fill').checked || ms.length < 2) { const cut = await cutMagnetHoles(ms, ms); return { data: writeSTL([...cut.meshes, ...extra]), note: pnote + cut.note, holes: cut.holes }; }
+  if ($('exp-fill-how').value === 'filler') {
+    loading.show('Filling seams'); let f;
+    try { f = await seamFillers(ms, fillMax()); } finally { loading.hide(); }
+    const cut = await cutMagnetHoles(ms, ms);
+    return { data: writeSTL([...cut.meshes, ...extra, ...f.meshes]), holes: cut.holes,
+      note: pnote + cut.note + (f.meshes.length ? `Filled ${f.meshes.length} seam${f.meshes.length === 1 ? '' : 's'} (${f.vol.toFixed(f.vol < 1 ? 3 : 1)} mm³).` : `No gaps under ${fillMax()} mm.`) };
+  }
   toast('Filling seams…'); await nextFrame();
   const { out, stats } = fillSeamsAll(ms, fillOpts());
   const left = gapsLeft(ms, out, fillOpts().maxGap * 2);
@@ -9296,7 +10163,7 @@ function handleMagnetClick(hit) {
   const others = liveParts().filter(x => x !== m && isVisibleChain(x) && !boxed(x));
   const rc = new THREE.Raycaster(p.clone().addScaledVector(n, -0.6), n, 0, 2.6); rc.firstHitOnly = true;
   const h2 = rc.intersectObjects(others, false)[0];
-  if (h2 && !magShift) { const cs = connsBetween(m, h2.object); if (cs.length) { addConnMagnet(cs[0]); toast(`Magnet placed at the connection between ${m.name} and ${h2.object.name}: it follows if you change the connection. Shift-click to put it exactly where you click.`, 'ok'); return; } }
+  if (h2 && !magShift) { const cs = connsBetween(m, h2.object); if (cs.length) { addConnMagnet(cs[0]); toast(`Magnet placed at the connection between ${m.name} and ${h2.object.name}.`, 'ok'); return; } }
   if (h2) { const rough = [{ m, o: p, n }, { m: h2.object, o: h2.point.clone(), n: n.clone().negate() }]; addMagnet(magAlign() === 'seam' ? alignedPair(...rough) || rough : rough); }
   else { magPending = { m, o: p, n }; updateStep(); $('step-text').textContent = `No part touches ${m.name} there. Click the spot on the part it fits against (Esc to cancel)`; rebuildMagnets(); }
 }
@@ -9395,6 +10262,16 @@ const seamFx = new THREE.Group(); scene.add(seamFx);
 function clearSeamPreview() { while (seamFx.children.length) { const c = seamFx.children.pop(); c.geometry?.dispose(); } $('exp-preview').setAttribute('aria-pressed', 'false'); $('exp-preview').textContent = 'Show seams'; }
 async function showSeamPreview() {
   const ms = exportMeshes(); if (ms.length < 2) { toast('Fill seams needs at least two parts.'); return; }
+  if ($('exp-fill-how').value === 'filler') {
+    loading.show('Finding seams'); let f;
+    try { f = await seamFillers(ms, fillMax()); } finally { loading.hide(); }
+    clearSeamPreview();
+    const mat = new THREE.MeshBasicMaterial({ color: '#d6a24a', depthTest: false, transparent: true, opacity: 0.85 });
+    for (const m of f.meshes) { const x = new THREE.Mesh(m.geometry, mat); x.renderOrder = 999; seamFx.add(x); }
+    $('exp-preview').setAttribute('aria-pressed', 'true'); $('exp-preview').textContent = 'Hide seams';
+    $('exp-fill-note').textContent = f.meshes.length ? `${f.meshes.length} filler${f.meshes.length === 1 ? '' : 's'} (amber), ${f.vol.toFixed(f.vol < 1 ? 3 : 1)} mm³.` : `No gaps under ${fillMax()} mm.`;
+    return;
+  }
   toast('Finding seams…'); await nextFrame();
   const o = fillOpts(), { out, stats } = fillSeamsAll(ms, o), wide = gapsLeft(ms, out, o.maxGap * 2);
   clearSeamPreview();
@@ -9407,6 +10284,224 @@ async function showSeamPreview() {
   $('exp-fill-note').textContent = (stats.moved ? `${stats.seams} seam${stats.seams === 1 ? '' : 's'}: ${stats.moved.toLocaleString()} corners (amber) pushed by up to ${stats.largest.toFixed(2)} mm. No slits left up to ${o.maxGap} mm.`
     : `No parts within ${o.maxGap} mm of each other.`) + (wide.open ? ` Red: ${wide.open} spot${wide.open > 1 ? 's' : ''} with a gap wider than ${o.maxGap} mm that won't be filled.` : '');
 }
+// ---------------------------------------------------------------------------
+// Resin seams: sink a snapped part into the other one, or fill the slit between two parts with a solid
+// ---------------------------------------------------------------------------
+/** Signed distance (mm, negative inside) from a world point to a part's skin, if within lim; the face normal it saw (local). */
+function sdfOf(m) {
+  m.updateMatrixWorld(true);
+  const g = m.geometry, inv = m.matrixWorld.clone().invert(), s = Math.cbrt(Math.abs(m.matrixWorld.determinant())) || 1;
+  const P = g.attributes.position.array, I = g.index.array, pl = V(), hit = {}, a = V(), b = V(), c = V();
+  return (p, lim) => {
+    pl.copy(p).applyMatrix4(inv);
+    const h = g.boundsTree.closestPointToPoint(pl, hit, 0, lim / s); if (!h) return null;
+    const f = 3 * h.faceIndex; a.fromArray(P, 3 * I[f]); b.fromArray(P, 3 * I[f + 1]).sub(a); c.fromArray(P, 3 * I[f + 2]).sub(a);
+    const n = b.cross(c), off = pl.sub(h.point), sg = off.dot(n) < 0 ? -1 : 1;
+    // which way is out: straight from the skin to the point (edges and corners have no one face), else the face's
+    if (h.distance * s > 1e-3) n.copy(off).multiplyScalar(sg);
+    return { d: sg * h.distance * s, n };
+  };
+}
+/** Points on a part's skin (world): its corners and triangle middles, thinned to about cap of each. */
+function skinPoints(m, cap = 40000) {
+  m.updateMatrixWorld(true);
+  const P = m.geometry.attributes.position.array, I = m.geometry.index.array, W = m.matrixWorld, out = [];
+  const nv = P.length / 3, sv = Math.max(1, Math.floor(nv / cap)), nt = I.length / 3, st = Math.max(1, Math.floor(nt / cap));
+  for (let i = 0; i < nv; i += sv) out.push(V(P[3 * i], P[3 * i + 1], P[3 * i + 2]).applyMatrix4(W));
+  for (let t = 0; t < nt; t += st) { const a = 3 * I[3 * t], b = 3 * I[3 * t + 1], c = 3 * I[3 * t + 2];
+    out.push(V((P[a] + P[b] + P[c]) / 3, (P[a + 1] + P[b + 1] + P[c + 1]) / 3, (P[a + 2] + P[b + 2] + P[c + 2]) / 3).applyMatrix4(W)); }
+  return out;
+}
+/** How far, and which way, to push child so it sits amt mm into fixed: { v, gap } or null if they aren't near. */
+function sinkPush(child, fixed, amt, axis) {
+  const sd = sdfOf(fixed), nm = new THREE.Matrix3().getNormalMatrix(fixed.matrixWorld), hits = [];
+  for (const p of skinPoints(child)) { const r = sd(p, 3 + amt); if (r) hits.push({ d: r.d, n: r.n.clone().applyMatrix3(nm).normalize() }); }
+  if (!hits.length) return null;
+  let dmin = Infinity; for (const h of hits) dmin = Math.min(dmin, h.d);
+  const gap = Math.max(0, dmin), n = V(); let k = 0;
+  for (const h of hits) if (h.d >= -(amt + 0.3) && h.d <= gap + 0.3 + amt) { n.addScaledVector(h.n, 1 / (0.05 + Math.abs(h.d - dmin))); k += 1 / (0.05 + Math.abs(h.d - dmin)); }
+  if (!k || n.length() < 0.35 * k) {               // all round (a ball in its socket): along the joint, away from the part it sits in
+    n.copy(axis || V(0, 0, 1)).normalize();
+    if (n.dot(worldBox(child).getCenter(V()).sub(worldBox(fixed).getCenter(V()))) < 0) n.negate();
+  } else n.normalize();
+  return { v: n.multiplyScalar(-(gap + amt)), gap };
+}
+/** The closing field round the seam between A and B, for the level set: { F, dims, origin, h } or null if they're apart. */
+function gapField(A, B, maxGap, maxCells = 7e5) {
+  const sA = sdfOf(A), sB = sdfOf(B), reach = maxGap + 0.05;
+  const box = new THREE.Box3();
+  for (const p of skinPoints(A)) if (sB(p, reach)) box.expandByPoint(p);
+  for (const p of skinPoints(B)) if (sA(p, reach)) box.expandByPoint(p);
+  if (box.isEmpty()) return null;
+  const r = maxGap / 2 + 0.02;                     // the closing ball: fills slits up to twice this wide
+  let h = Math.max(0.025, r / 3);
+  const pad = hh => r + Math.max(0.15, 2 * hh) + maxGap + 3 * hh, size = box.getSize(V());
+  const cells = hh => [0, 1, 2].map(i => Math.ceil((size.getComponent(i) + 2 * pad(hh)) / hh) + 1);
+  while (cells(h).reduce((a, b) => a * b, 1) > maxCells) h *= 1.12;
+  const din = Math.max(0.15, 2 * h), cap = maxGap + 2 * h, lim = maxGap + r + din + 4 * h;
+  const [nx, ny, nz] = cells(h), N = nx * ny * nz, o = box.min.clone().subScalar(pad(h));
+  const dA = new Float32Array(N), dB = new Float32Array(N), out = new Uint8Array(N), p = V();
+  for (let k = 0, g = 0; k < nz; k++) for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++, g++) {
+    p.set(o.x + i * h, o.y + j * h, o.z + k * h);
+    const a = sA(p, lim), b = sB(p, lim);
+    dA[g] = a ? a.d : NaN; dB[g] = b ? b.d : NaN;
+    const da = a ? Math.max(0, a.d) : Infinity, db = b ? Math.max(0, b.d) : Infinity;
+    out[g] = Math.min(da, db) > r ? 1 : 0;      // outside the parts grown by r
+  }
+  const E = distanceToMask(out, nx, ny, nz), F = new Float32Array(N);
+  for (let g = 0; g < N; g++) {
+    const a = dA[g], b = dB[g];
+    F[g] = a !== a || b !== b ? -lim : Math.min(E[g] * h - r - 0.35 * h, a + din, b + din, cap - a, cap - b);   // (less a little: cells overshoot flat sides)
+  }
+  return { F, dims: [nx, ny, nz], origin: [o.x, o.y, o.z], h };
+}
+/** A solid filling the gap between A and B (world soup, Float32Array), or null. */
+async function gapFiller(A, B, maxGap, maxCells) {
+  const f = gapField(A, B, maxGap, maxCells); if (!f) return null;
+  const r = await solidJob({ gapfill: f });
+  return r.positions.length ? r : null;
+}
+const fillMax = () => Math.min(3, Math.max(0.05, +$('exp-gap').value || 0.5));
+/*
+ * Gap plugs: a slab that fills the seam between two parts. The seam's plane is the section plane if the section view
+ * is on, else found from where the parts come close. Each part is cut a little way in from the seam; the outlines,
+ * taken together as chosen (Shape, Grow, Round, Scale, Thickness in Properties), are stood up across the gap. It's a
+ * part like any other, so it can be moved and turned too; it merges with the parts on export.
+ */
+const PLUG_DEFAULT = { take: 'both', shape: 'outline', grow: 0, round: 0, scale: 100, depth: 0.4 };
+/** The seam between A and B: { o, n (A to B), u, v, gap } in world space, or null if they aren't near. */
+function seamFrame(A, B, reach) {
+  const sA = sdfOf(A), sB = sdfOf(B), nmA = new THREE.Matrix3().getNormalMatrix(A.matrixWorld);
+  const pa = [], pb = [], n = V(); let gs = 0, gk = 0;
+  for (const p of skinPoints(A, 20000)) if (sB(p, reach)) pa.push(p);
+  for (const p of skinPoints(B, 20000)) { const r = sA(p, reach); if (!r) continue; pb.push(p); const w = 1 / (0.05 + Math.max(0, r.d)); n.addScaledVector(r.n.applyMatrix3(nmA).normalize(), w); gs += Math.max(0, r.d) * w; gk += w; }
+  const mean = l => l.reduce((a, p) => a.add(p), V()).multiplyScalar(1 / l.length);
+  let o;
+  if (sec.on) {                                   // the section plane, wherever you've put it
+    secObj.updateMatrixWorld(true); o = V().setFromMatrixPosition(secObj.matrixWorld); n.set(0, 0, 1).transformDirection(secObj.matrixWorld);
+    if (n.dot(worldBox(B).getCenter(V()).sub(worldBox(A).getCenter(V()))) < 0) n.negate();
+  } else {
+    if (!pa.length || !pb.length || n.lengthSq() < 1e-12) return null;
+    n.normalize(); o = mean(pa).add(mean(pb)).multiplyScalar(0.5);
+  }
+  // the long way across the seam
+  const pts = [...pa, ...pb]; let u = jointBasis(n).X;
+  if (pts.length > 2) {
+    const c = mean(pts), C = [0, 0, 0, 0, 0, 0], b = jointBasis(n);
+    for (const p of pts) { const d = p.clone().sub(c), x = d.dot(b.X), y = d.dot(b.Y); C[0] += x * x; C[1] += x * y; C[2] += y * y; }
+    const t = 0.5 * Math.atan2(2 * C[1], C[0] - C[2]); u = b.X.clone().multiplyScalar(Math.cos(t)).addScaledVector(b.Y, Math.sin(t)).normalize();
+  }
+  return { o, n, u, v: n.clone().cross(u).normalize(), gap: gk ? gs / gk : 0 };
+}
+/** A part's outline cut by the plane at height z (along f.n from f.o), as polygons in the seam's x/y. */
+function outlineAt(m, f, z) {
+  const c = f.o.clone().addScaledVector(f.n, z), plane = new THREE.Plane().setFromNormalAndCoplanarPoint(f.n, c), R = worldBox(m).getSize(V()).length() + 1;
+  const seg = sliceMesh(m.geometry, m.matrixWorld, plane, c, R, f.u, f.v, BVH);
+  return chainSegments(seg, R).filter(l => l.closed && l.pts.length >= 8).map(l => { const q = []; for (let i = 0; i < l.pts.length - 2; i += 2) q.push([l.pts[i], l.pts[i + 1]]); return q; });
+}
+/** Cut both parts just inside the seam: each tries a little deeper until it finds itself. */
+function plugOutlines(A, B, f) {
+  const cut = (m, s) => { for (const d of [0.2, 0.5, 1, 2, 0]) { const o = outlineAt(m, f, s * (f.gap / 2 + d)); if (o.length) return o; } return []; };
+  return { A: cut(A, -1), B: cut(B, 1) };
+}
+/** Turn the seam's frame (and the outlines with it) square to their straight edges, if they have a main direction. */
+function squarePlugFrame(f, out) {
+  const H = new Float64Array(90); let tot = 0;
+  for (const l of [...out.A, ...out.B]) for (let i = 0; i < l.length; i++) { const [x0, y0] = l[i], [x1, y1] = l[(i + 1) % l.length], L = Math.hypot(x1 - x0, y1 - y0);
+    let a = Math.atan2(y1 - y0, x1 - x0) * 180 / Math.PI; a = ((a % 90) + 90) % 90; H[Math.round(a) % 90] += L; tot += L; }
+  let best = 0, bw = 0; for (let i = 0; i < 90; i++) { const w = H[i] + 0.5 * (H[(i + 1) % 90] + H[(i + 89) % 90]); if (w > bw) { bw = w; best = i; } }
+  if (!tot || bw < 0.3 * tot || !best) return;
+  const phi = (best > 45 ? best - 90 : best) * Math.PI / 180, c = Math.cos(phi), sn = Math.sin(phi);
+  const u = f.u.clone().multiplyScalar(c).addScaledVector(f.v, sn), v = f.v.clone().multiplyScalar(c).addScaledVector(f.u, -sn); f.u = u; f.v = v;
+  for (const l of [...out.A, ...out.B]) for (const q of l) { const [x, y] = q; q[0] = x * c + y * sn; q[1] = -x * sn + y * c; }
+}
+/** Build (or rebuild) a plug's shape from its settings: geometry in its own frame. */
+async function plugGeometry(q) {
+  const r = await solidJob({ plug: { A: q.outA, B: q.outB, q: { ...q, thick: q.thick } } });
+  return r.positions.length ? r : null;
+}
+const plugFrameMatrix = f => new THREE.Matrix4().makeBasis(f.u, f.v, f.n).setPosition(f.o);
+/** Fill the gap between two parts with a plug: a new part, attached to the one that hangs off the other. */
+async function fillGapCmd(A, B) {
+  if (!A || !B || A === B) { toast('Select two parts.', 'bad'); return; }
+  scene.updateMatrixWorld(true);
+  const f = seamFrame(A, B, fillMax() + 0.5);
+  if (!f) { toast(`${A.name} and ${B.name} aren't close enough. Use the section view (K) to place the plane.`, 'bad'); return; }
+  const out = plugOutlines(A, B, f);
+  if (!out.A.length && !out.B.length) { toast('No outline at the seam. Use the section view (K) to place the plane.', 'bad'); return; }
+  squarePlugFrame(f, out);
+  const q = { ...PLUG_DEFAULT, a: A.uuid, b: B.uuid, gap: +f.gap.toFixed(3), thick: +(f.gap + 2 * PLUG_DEFAULT.depth).toFixed(2), outA: out.A, outB: out.B };
+  loading.show('Filling the gap'); await nextFrame();
+  let r; try { r = await plugGeometry(q); } catch (e) { console.warn(e); toast(`Couldn't fill it (${e.message || e}).`, 'bad'); return; } finally { loading.hide(); }
+  if (!r) { toast('Nothing to fill there.', 'bad'); return; }
+  pushUndo();
+  const m = addPart(liveParts().some(x => /^Gap fill( \d+)?$/.test(x.name)) ? nextName('Gap fill') : 'Gap fill', geomFromSoup(r.positions), { welded: true, color: '#d6a24a' });
+  m.userData.part.plug = q;
+  setWorld(m, plugFrameMatrix(f));
+  const host = isDescendant(B, A) ? B : isDescendant(A, B) ? A : B;
+  host.attach(m);
+  afterHierarchyChange(); markDirty(); select(m); setTool('move');
+  toast(`${m.name}: ${r.area.toFixed(1)} mm² across, ${q.thick} mm thick. Shape it in Properties.`, 'ok');
+}
+async function remakePlug(m) {
+  const pt = m.userData.part, q = pt.plug; if (!q) return;
+  let r; try { r = await plugGeometry(q); } catch (e) { console.warn(e); toast(`Couldn't remake it (${e.message || e}).`, 'bad'); return; }
+  if (!r) { toast('That leaves nothing: shrunk too far?', 'bad'); return; }
+  const g = geomFromSoup(r.positions);
+  m.geometry = g; pt.geomKey = THREE.MathUtils.generateUUID(); pt.topo = null; pt.tris = g.index.count / 3; pt.paint = null; refreshPaint(m);
+  afterHierarchyChange(); markDirty();
+}
+/** Cut the outlines again where the plug sits now (after moving it, or the parts). */
+function recutPlug(m) {
+  const q = m.userData.part.plug, A = partById(q.a), B = partById(q.b); if (!A || !B) { toast("One of its parts is gone.", 'bad'); return false; }
+  scene.updateMatrixWorld(true);
+  const W = m.matrixWorld, f = { o: V().setFromMatrixPosition(W), u: V(1, 0, 0).transformDirection(W), v: V(0, 1, 0).transformDirection(W), n: V(0, 0, 1).transformDirection(W), gap: q.gap };
+  const out = plugOutlines(A, B, f); if (!out.A.length && !out.B.length) { toast('No outline here.', 'bad'); return false; }
+  q.outA = out.A; q.outB = out.B; return true;
+}
+function plugRows(p, el) {
+  const pt = p.userData.part, q = pt.plug; if (!q) return;
+  const box = document.createElement('div'); box.className = 'mods'; el.append(box);
+  const h = document.createElement('div'); h.className = 'mod-h'; h.textContent = 'Gap fill'; box.append(h);
+  const grid = document.createElement('div'); grid.className = 'mod-grid'; box.append(grid);
+  const go = () => remakePlug(p);
+  const sel = (label, key, opts, title = '') => {
+    const l = document.createElement('label'); l.textContent = label; if (title) l.title = title;
+    const s = document.createElement('select'); s.className = 'num osel'; s.style.cssText = 'width:auto;text-align:left';
+    for (const [v, t] of opts) { const o = document.createElement('option'); o.value = v; o.textContent = t; s.append(o); }
+    s.value = q[key]; s.addEventListener('change', () => { pushUndo(); q[key] = s.value; go(); }); grid.append(l, s);
+  };
+  const num = (label, key, step, min, max, title = '') => {
+    const l = document.createElement('label'); l.textContent = label; if (title) l.title = title;
+    const n = document.createElement('input'); n.type = 'number'; n.className = 'num'; n.step = step; n.min = min; n.max = max; n.value = q[key];
+    n.addEventListener('change', () => { let v = +n.value; if (!isFinite(v)) return; pushUndo(); q[key] = Math.min(max, Math.max(min, v)); go(); }); grid.append(l, n);
+  };
+  sel('Shape', 'shape', [['outline', 'Outline'], ['hull', 'Hull'], ['box', 'Box'], ['round', 'Round']], 'Outline follows the parts; Hull, Box and Round are simpler');
+  sel('Outline of', 'take', [['both', 'Both (overlap)'], ['either', 'Either'], ['fixed', partById(q.a)?.name || 'First'], ['moving', partById(q.b)?.name || 'Second']]);
+  num('Grow mm', 'grow', 0.1, -20, 20, 'Out, or in if less than 0');
+  num('Round mm', 'round', 0.1, 0, 20, 'Rounds its corners');
+  num('Scale %', 'scale', 5, 5, 500);
+  num('Thickness mm', 'thick', 0.05, 0.05, 50, `The gap was ${q.gap} mm`);
+  const row = document.createElement('div'); row.className = 'btnrow'; box.append(row);
+  const b = document.createElement('button'); b.type = 'button'; b.className = 'btn'; b.textContent = 'Recut here'; b.title = 'Take the outlines again where it sits now';
+  b.addEventListener('click', () => { pushUndo(); if (recutPlug(p)) remakePlug(p); }); row.append(b);
+}
+/** Every pair of parts within reach of each other. */
+function nearPairs(ms, gap) {
+  const bx = ms.map(m => worldBox(m).expandByScalar(gap)), out = [];
+  for (let i = 0; i < ms.length; i++) for (let j = i + 1; j < ms.length; j++) if (bx[i].intersectsBox(bx[j])) out.push([ms[i], ms[j]]);
+  return out;
+}
+/** Fillers for every seam in ms (for export): meshes in world space. */
+async function seamFillers(ms, gap) {
+  const list = ms.filter(m => !m.userData.part.plug), pairs = nearPairs(list, gap), out = []; let vol = 0;
+  for (let i = 0; i < pairs.length; i++) {
+    loading.set(0.1 + 0.8 * i / pairs.length, `Seam ${i + 1} of ${pairs.length}…`); await nextFrame();
+    try { const r = await gapFiller(pairs[i][0], pairs[i][1], gap, 3.5e5); if (r) { const m = new THREE.Mesh(geomFromSoup(r.positions)); m.updateMatrixWorld(true); out.push(m); vol += r.volume; } }
+    catch (e) { console.warn(e); }
+  }
+  return { meshes: out, vol, pairs: pairs.length };
+}
 $('exp-merge').addEventListener('change', () => { $('exp-merge-f').hidden = $('exp-merge-note').hidden = !$('exp-merge').checked; });
 $('exp-pockets').addEventListener('change', () => { $('exp-pockets-f').hidden = !$('exp-pockets').checked; if (!$('exp-pockets').checked) clearPocketPreview(); markDirty(); });
 $('exp-pocket-show').addEventListener('click', () => { if ($('exp-pocket-show').getAttribute('aria-pressed') === 'true') clearPocketPreview(); else showPocketPreview(); });
@@ -9415,7 +10510,9 @@ $('exp-fill').addEventListener('change', () => { $('exp-fill-f').hidden = !$('ex
 $('exp-sprue').addEventListener('click', () => exportSprues());
 $('exp-sprue-clear').addEventListener('click', () => { pushUndo(); sprues = null; afterHierarchyChange(); toast('Removed the sprue frames.'); });
 $('exp-preview').addEventListener('click', () => { if ($('exp-preview').getAttribute('aria-pressed') === 'true') clearSeamPreview(); else showSeamPreview(); });
-['exp-gap', 'exp-overlap'].forEach(id => $(id).addEventListener('change', () => { if (seamFx.children.length) showSeamPreview(); markDirty(); }));
+['exp-gap', 'exp-overlap', 'exp-fill-how'].forEach(id => $(id).addEventListener('change', () => { syncFillHow(); if (seamFx.children.length) showSeamPreview(); markDirty(); }));
+function syncFillHow() { const f = $('exp-fill-how').value === 'filler'; $('exp-overlap').hidden = $('exp-overlap-l').hidden = f;
+  $('exp-fill-note').textContent = f ? 'Adds a solid in each gap.' : 'Pushes surfaces together.'; if ($('adj-fillmax') && document.activeElement !== $('adj-fillmax')) $('adj-fillmax').value = $('exp-gap').value; }
 $('exp-each').addEventListener('click', () => exportSeparate(exportMeshes(), 'parts'));
 /** One STL per part, each where it sits now (so they line up again opened together). */
 async function exportSeparate(all, zipName = 'parts') {
@@ -9481,7 +10578,7 @@ renderer.domElement.addEventListener('pointerup', e => {
   }
   if (tool === 'ORIENT') { if (hit) orientFromFace(hit); return; }
   const multi = e.ctrlKey || e.metaKey || e.shiftKey;
-  if (multi) { if (hit) select(hit.object, 'toggle'); return; }      // Ctrl-click: add or remove, never clears
+  if (multi) { if (hit) select(hit.object, 'toggle'); return; }      // Ctrl+click: add or remove, never clears
   select(hit ? hit.object : null);
   if (tool === 'pose' && hit && !jointOf(hit.object)) { /* toast shown by syncGizmo */ }
 });
@@ -9592,7 +10689,7 @@ function setOrtho(on) {
   $('menu-ortho')?.setAttribute('aria-checked', String(!!on));
 }
 
-// Colour tool: drag on a part to paint (a drag off the parts still turns the view), Alt-click picks up a colour
+// Colour tool: drag on a part to paint (a drag off the parts still turns the view), Alt+click picks up a colour
 const brushRing = new THREE.Mesh(new THREE.RingGeometry(0.86, 1, 48), new THREE.MeshBasicMaterial({ color: '#ffffff', transparent: true, opacity: 0.9, depthTest: false }));
 brushRing.renderOrder = 999; brushRing.visible = false; scene.add(brushRing);
 const paintMode = () => document.querySelector('#paint-mode [aria-pressed="true"]')?.dataset.v || 'brush';
@@ -9643,15 +10740,15 @@ function bindPaint() {
     $('paint-mode').querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', String(x === b))); $('paint-size-f').hidden = b.dataset.v !== 'brush'; brushRing.visible = false; });
   const syncSize = from => { const v = Math.max(0.1, +from.value || 1.5); $('paint-size').value = v; $('paint-size-r').value = Math.min(v, 8); };
   $('paint-size').addEventListener('change', () => syncSize($('paint-size'))); $('paint-size-r').addEventListener('input', () => syncSize($('paint-size-r')));
-  view.addEventListener('wheel', e => { if (tool !== 'paint' || !e.altKey) return; e.preventDefault(); e.stopImmediatePropagation();      // Alt-wheel: brush size
+  view.addEventListener('wheel', e => { if (tool !== 'paint' || !e.altKey) return; e.preventDefault(); e.stopImmediatePropagation();      // Alt+wheel: brush size
     $('paint-size').value = Math.max(0.1, Math.min(30, +$('paint-size').value * (e.deltaY > 0 ? 0.9 : 1.1))).toFixed(2); syncSize($('paint-size')); }, { passive: false, capture: true });
   $('set-plastic').addEventListener('change', applyPlastic);
 }
 
-// Ctrl-drag (Cmd on a Mac) on the viewport: box-select every part that shows inside the box
+// Ctrl+drag (Cmd on a Mac) on the viewport: box-select every part that shows inside the box
 let marq = null;
 renderer.domElement.addEventListener('pointerdown', e => {
-  if (e.button !== 0 || !(e.ctrlKey || e.metaKey) || SNAP_STEPS[tool] || tool === 'ORIENT' || tool === 'pose' || tc.axis !== null) return;   // Shift-drag still pans
+  if (e.button !== 0 || !(e.ctrlKey || e.metaKey) || SNAP_STEPS[tool] || tool === 'ORIENT' || tool === 'pose' || tc.axis !== null) return;   // Shift+drag still pans
   orbit.enabled = false;                                      // this drag selects instead of orbiting
   marq = { x0: e.clientX, y0: e.clientY, x1: e.clientX, y1: e.clientY, view: view.getBoundingClientRect() };
 }, { capture: true });
@@ -9665,7 +10762,7 @@ window.addEventListener('pointermove', e => {
 window.addEventListener('pointerup', () => {
   if (!marq) return;
   const m = marq; marq = null; orbit.enabled = true; $('marquee').hidden = true;
-  if (Math.hypot(m.x1 - m.x0, m.y1 - m.y0) < 5) return;       // just a Ctrl-click: handled by the click
+  if (Math.hypot(m.x1 - m.x0, m.y1 - m.y0) < 5) return;       // just a Ctrl+click: handled by the click
   const r = renderer.domElement.getBoundingClientRect();
   const x0 = Math.min(m.x0, m.x1), x1 = Math.max(m.x0, m.x1), y0 = Math.min(m.y0, m.y1), y1 = Math.max(m.y0, m.y1);
   const hits = [], v = V();
@@ -9724,6 +10821,7 @@ $('file-input').addEventListener('change', e => { importFiles(e.target.files); e
 $('btn-sample').addEventListener('click', loadSample);
 $('btn-arrange').addEventListener('click', layOut);
 $('btn-sprue').addEventListener('click', putOnSprues);
+$('menu-sprue-photo').addEventListener('click', () => spruesAsPhoto().catch(e => { console.error(e); toast(`Couldn't: ${e.message}`, 'bad'); }));
 $('btn-undo').addEventListener('click', undo);
 $('btn-redo').addEventListener('click', redo);
 const syncPair = (r, n) => { $(r).addEventListener('input', () => { $(n).value = $(r).value; }); $(n).addEventListener('change', () => { $(r).value = $(n).value; }); };
@@ -9841,7 +10939,7 @@ window.addEventListener('keydown', e => {
   }
   if (k === 'delete' || k === 'x') { deleteSelected(); return; }
   if (k === 'f' || k === '.') { frameSelected(); return; }
-  if (k === 'home') { frame(benchBox()); return; }
+  if (k === 'home') { $('nav-home').click(); return; }
 });
 function frameSelected() { frame(selection.length ? sceneBox([...new Set(selectionRoots().flatMap(subtreeParts))]) : sceneBox(liveParts().filter(isVisibleChain))); }
 function selectAll() { selectMany(liveParts().filter(isVisibleChain)); toast(`Selected all ${selection.length} parts.`); }
@@ -9934,7 +11032,7 @@ function pasteClip() {
   clip.pastes++;
   afterHierarchyChange(); markDirty(); selectMany(made); setTool('move');
   const n = made.reduce((a, m) => a + countParts(m), 0);
-  toast(`Pasted ${n === 1 ? made[0].name : n + ' parts'}${shift ? ' beside the originals' : ''}: drag the arrows to move ${n === 1 ? 'it' : 'them'}.`, 'ok');
+  toast(`Pasted ${n === 1 ? made[0].name : n + ' parts'}${shift ? ' beside the originals' : ''}.`, 'ok');
 }
 const countParts = root => tplParts(root).length;
 const tplParts = root => { const out = []; root.traverse(o => { if (o.userData?.part) out.push(o); }); return out; };
@@ -9965,7 +11063,7 @@ function rebuildPickFx() {
 // ---------------------------------------------------------------------------
 // Projects: autosave to this browser (IndexedDB) and project files (.zip)
 // ---------------------------------------------------------------------------
-const SETTING_IDS = ['lucky-effort', 'set-smooth', 'set-balltol', 'set-radius', 'set-flat', 'set-joints', 'set-qty', 'set-mirror', 'set-mirror-axis', 'set-orbitsel', 'set-plastic', 'ar-tol', 'set-crease', 'exp-fill', 'exp-merge', 'exp-loose', 'exp-gap', 'exp-overlap', 'exp-pockets', 'exp-pocket-res', 'exp-pocket-drain', 'exp-glue', 'exp-glue-ooze', 'exp-glue-relief', 'exp-glue-scatter', 'exp-glue-fit', 'exp-glue-gap', 'exp-rebuild', 'exp-rebuild-detail'];
+const SETTING_IDS = ['lucky-effort', 'set-smooth', 'set-balltol', 'set-radius', 'set-flat', 'set-joints', 'set-qty', 'set-mirror', 'set-mirror-axis', 'set-orbitsel', 'set-plastic', 'ar-tol', 'set-crease', 'exp-fill', 'exp-merge', 'exp-loose', 'exp-gap', 'exp-overlap', 'exp-fill-how', 'exp-pockets', 'exp-pocket-res', 'exp-pocket-drain', 'exp-glue', 'exp-glue-ooze', 'exp-glue-relief', 'exp-glue-scatter', 'exp-glue-fit', 'exp-glue-gap', 'exp-rebuild', 'exp-rebuild-detail'];
 const project = { id: THREE.MathUtils.generateUUID(), name: 'Untitled kit', dirty: false, timer: 0, saving: false, loading: false, saved: new Set() };
 let idb = null;
 const idbReady = new Promise(res => {
@@ -9994,7 +11092,7 @@ function serializeProject() {
     parts: liveParts().map(m => ({ id: m.uuid, name: m.name, color: m.userData.part.color, visible: m.visible, fill: m.userData.part.fill || null, paint: !!m.userData.part.paint,
       geom: storedKey(m), tris: m.userData.part.tris, parent: parentId(m), ...tr(m),
       mods: m.userData.part.mods?.length ? JSON.parse(JSON.stringify(m.userData.part.mods, (k, v) => k === 'err' ? undefined : v)) : undefined,
-      owner: m.userData.part.owner || undefined, ooze: m.userData.part.ooze || undefined, grower: m.userData.part.grower || undefined, prim: m.userData.part.prim || undefined, axes: m.userData.part.axes || undefined, pivot: m.userData.part.pivot || undefined, noGrow: m.userData.part.noGrow || undefined, path: m.userData.part.source?.path || undefined, relief: m.userData.part.relief ? encodeRelief(m.userData.part.relief) || undefined : undefined })),
+      owner: m.userData.part.owner || undefined, ooze: m.userData.part.ooze || undefined, grower: m.userData.part.grower || undefined, prim: m.userData.part.prim || undefined, plug: m.userData.part.plug || undefined, axes: m.userData.part.axes || undefined, pivot: m.userData.part.pivot || undefined, noGrow: m.userData.part.noGrow || undefined, path: m.userData.part.source?.path || undefined, relief: m.userData.part.relief ? encodeRelief(m.userData.part.relief) || undefined : undefined })),
     joints: joints.filter(j => j.parent).map(j => { const jd = j.userData.joint; return { id: j.uuid, parent: parentId(j), size: jd.size, rest: jd.rest.toArray(),
       type: jd.type || 'pinned', restPos: jd.restPos.toArray(), min: jd.min, max: jd.max, axis: jd.axis || null, axisName: jd.axisName || '', pointOff: jd.pointOff || null, partOff: jd.partOff || null, ...tr(j) }; }),
     links: JSON.parse(JSON.stringify(links)),
@@ -10005,6 +11103,7 @@ function serializeProject() {
     sprues: sprues ? JSON.parse(JSON.stringify(sprues)) : null,
     kit: kit ? JSON.parse(JSON.stringify(kit)) : null,
     magnets: JSON.parse(JSON.stringify(magnets)),
+    groups: JSON.parse(JSON.stringify(bgroups)),
   };
 }
 function geomBuffers(m) {
@@ -10027,7 +11126,7 @@ function buildProject(data, geoms, paints = new Map()) {
   [...parts, ...joints].forEach(o => o.parent && o.parent.remove(o));
   parts.length = 0; joints.length = 0; undoStack.length = 0; redoStack.length = 0; lastOp = null;
   for (const [id, v] of Object.entries(data.settings || {})) { const el = $(id); if (!el) continue; if (el.type === 'checkbox') el.checked = !!v; else el.value = v; }
-  $('set-smooth-n').value = $('set-smooth').value; SLIDERS.forEach(syncSlider); $('exp-fill-f').hidden = !$('exp-fill').checked; $('exp-pockets-f').hidden = !$('exp-pockets').checked; $('exp-glue-f').hidden = !$('exp-glue').checked; $('exp-merge-f').hidden = $('exp-merge-note').hidden = !$('exp-merge').checked;
+  $('set-smooth-n').value = $('set-smooth').value; SLIDERS.forEach(syncSlider); $('exp-fill-f').hidden = !$('exp-fill').checked; syncFillHow(); $('exp-pockets-f').hidden = !$('exp-pockets').checked; $('exp-glue-f').hidden = !$('exp-glue').checked; $('exp-merge-f').hidden = $('exp-merge-note').hidden = !$('exp-merge').checked;
   const byId = new Map(), missing = [], shared = new Map();
   for (const p of data.parts) {
     const rec = geoms.get(p.geom); if (!rec) { missing.push(p.name); continue; }
@@ -10039,6 +11138,7 @@ function buildProject(data, geoms, paints = new Map()) {
     if (p.owner) pt.owner = p.owner;
     if (p.ooze) pt.ooze = p.ooze;
     if (p.prim) pt.prim = p.prim;
+    if (p.plug) pt.plug = p.plug;
     if (p.path) pt.source = { folder: null, path: p.path };
     if (p.axes) pt.axes = p.axes; if (p.pivot) pt.pivot = p.pivot;
     if (p.grower) { pt.grower = p.grower; styleDraft(m, !!p.grower.draft); } if (p.noGrow) pt.noGrow = p.noGrow;
@@ -10057,6 +11157,7 @@ function buildProject(data, geoms, paints = new Map()) {
   magnets = Array.isArray(data.magnets) ? JSON.parse(JSON.stringify(data.magnets)) : [];
   links = Array.isArray(data.links) ? JSON.parse(JSON.stringify(data.links)) : [];
   refs = Array.isArray(data.refs) ? JSON.parse(JSON.stringify(data.refs)) : []; rebuildRefs();
+  bgroups = Array.isArray(data.groups) ? JSON.parse(JSON.stringify(data.groups)) : []; bgActive = null; bgDraw(); renderGroups();
   kit = data.kit ? JSON.parse(JSON.stringify(data.kit)) : null; book.doc = null; buildKit().then(() => fitMat(true));
   applyPlastic();
   project.id = data.id; project.name = data.name || 'Untitled kit'; $('proj-name').value = project.name;
@@ -10078,7 +11179,7 @@ function markDirty() {
 async function saveToBrowser() {
   // a save already running: wait for it, then save whatever changed while it ran (switching projects relies on this)
   if (project.saving) { await project.saving; if (project.dirty) return saveToBrowser(); return; }
-  if (!(await idbReady)) { setProjStatus('not saved', 'bad'); $('proj-note').textContent = "This browser isn't letting the page store data (a private window, or site data blocked). Use Save project file to keep your work."; return; }
+  if (!(await idbReady)) { setProjStatus('not saved', 'bad'); $('proj-note').textContent = "This browser won't store data here. Use Save project file."; return; }
   let finished; project.saving = new Promise(r => { finished = r; }); setProjStatus('saving…', 'busy');
   const ver = project.ver || 0;
   try {
@@ -10091,7 +11192,7 @@ async function saveToBrowser() {
       const pt = m.userData.part; if (!pt.paint || pt.paintSaved === pt.paintVer) continue;
       await idbReq('geoms', 'readwrite', st => st.put(pt.paint.slice().buffer, 'paint:' + m.uuid)); pt.paintSaved = pt.paintVer;
     }
-    for (const k of [kit?.image, kit?.pdf, ...refs.map(r => r.asset)].filter(Boolean)) {   // box art, instructions and reference pictures, stored once like meshes
+    for (const k of [kit?.image, kit?.pdf, ...(kit?.sprues || []).map(x => x.asset), ...refs.map(r => r.asset)].filter(Boolean)) {   // box art, instructions and reference pictures, stored once like meshes
       if (project.saved.has(k) || !assets.has(k)) continue;
       await idbReq('geoms', 'readwrite', st => st.put(assets.get(k), k)); project.saved.add(k);
     }
@@ -10116,7 +11217,7 @@ async function openSaved(id) {
     const data = await idbReq('projects', 'readonly', st => st.get(id)); if (!data) throw new Error('not found');
     const geoms = new Map();
     for (const k of new Set(data.parts.map(p => p.geom))) { const rec = await idbReq('geoms', 'readonly', st => st.get(k)); if (rec) geoms.set(k, rec); }
-    for (const k of [data.kit?.image, data.kit?.pdf, ...(data.refs || []).map(r => r.asset)].filter(Boolean)) { const rec = await idbReq('geoms', 'readonly', st => st.get(k)); if (rec) assets.set(k, rec); }
+    for (const k of [data.kit?.image, data.kit?.pdf, ...(data.kit?.sprues || []).map(x => x.asset), ...(data.refs || []).map(r => r.asset)].filter(Boolean)) { const rec = await idbReq('geoms', 'readonly', st => st.get(k)); if (rec) assets.set(k, rec); }
     const paints = new Map();
     for (const p of data.parts) if (p.paint) { const rec = await idbReq('geoms', 'readonly', st => st.get('paint:' + p.id)); if (rec) paints.set(p.id, rec); }
     buildProject(data, geoms, paints); frame(sceneBox());
@@ -10174,7 +11275,7 @@ async function saveProjectFile() {
   for (const m of liveParts()) { const k = storedKey(m); if (seen.has(k)) continue; seen.add(k);
     const { pos, idx } = geomBuffers(m), head = new Uint32Array([pos.byteLength, idx.byteLength]);
     files.push({ name: `meshes/${k}.bin`, data: new Blob([head, pos, idx]) }); }
-  for (const k of [kit?.image, kit?.pdf, ...refs.map(r => r.asset)].filter(Boolean)) { const a = assets.get(k); if (a) files.push({ name: `assets/${k.slice(6)}`, data: new Blob([a.data]) }); }
+  for (const k of [kit?.image, kit?.pdf, ...(kit?.sprues || []).map(x => x.asset), ...refs.map(r => r.asset)].filter(Boolean)) { const a = assets.get(k); if (a) files.push({ name: `assets/${k.slice(6)}`, data: new Blob([a.data]) }); }
   for (const m of liveParts()) if (m.userData.part.paint) files.push({ name: `paint/${m.uuid}.bin`, data: new Blob([m.userData.part.paint]) });
   await deliver(files, `${safe(project.name)}.kitbash.zip`);
 }
@@ -10191,7 +11292,7 @@ async function openProjectFile(file) {
       const buf = await f.async('arraybuffer'), [pl, il] = new Uint32Array(buf, 0, 2);
       geoms.set(k, { pos: buf.slice(8, 8 + pl), idx: buf.slice(8 + pl, 8 + pl + il) });
     }
-    for (const [k, type, name] of [[data.kit?.image, 'image', data.kit?.artName], [data.kit?.pdf, 'application/pdf', data.kit?.pdfName], ...(data.refs || []).map(r => [r.asset, 'image', r.name + '.png'])]) {
+    for (const [k, type, name] of [[data.kit?.image, 'image', data.kit?.artName], [data.kit?.pdf, 'application/pdf', data.kit?.pdfName], ...(data.kit?.sprues || []).map(x => [x.asset, 'image', x.name]), ...(data.refs || []).map(r => [r.asset, 'image', r.name + '.png'])]) {
       const f = k && zip.file(`assets/${k.slice(6)}`); if (!f) continue;
       const nm = name || ''; const t = type === 'image' ? (/\.png$/i.test(nm) ? 'image/png' : /\.webp$/i.test(nm) ? 'image/webp' : /\.gif$/i.test(nm) ? 'image/gif' : 'image/jpeg') : type;
       assets.set(k, { type: t, name: nm, data: await f.async('arraybuffer') });
@@ -10219,6 +11320,7 @@ function closeDialogs() { let any = false; document.querySelectorAll('.dlg').for
 function showDockTab(tabId) {
   const tab = $(tabId), group = tab.closest('.dgroup'); group.classList.remove('folded'); group.querySelector('.dfold').setAttribute('aria-expanded', 'true');
   group.querySelectorAll('.dtab').forEach(t => { const on = t === tab; t.setAttribute('aria-selected', String(on)); t.tabIndex = on ? 0 : -1; $(t.getAttribute('aria-controls')).hidden = !on; });
+  if (tabId === 'tab-groups') renderGroups();
 }
 function closeMenus() { document.querySelectorAll('.menu .mlist').forEach(l => { l.hidden = true; l.previousElementSibling.setAttribute('aria-expanded', 'false'); }); }
 /** Grey out what can't be done right now, tick the toggles. */
@@ -10229,7 +11331,7 @@ function refreshMenus() {
   $('btn-arrange').disabled = $('btn-sprue').disabled = $('btn-autorig').disabled = !any; $('menu-unsprue').disabled = !sprues; $('menu-unbox').disabled = kit?.state !== 'sealed';
   $('menu-slot').disabled = selection.length < 2; $('menu-mirror').disabled = $('menu-array').disabled = !selection.length && !selected; $('menu-pockets').disabled = !liveParts().length; $('menu-nomagnets').disabled = !magnets.length; $('menu-clearpaint').disabled = !liveParts().some(m => m.userData.part.paint || m.userData.part.fill); $('menu-export').disabled = !any; $('menu-frame').disabled = !any;
   $('menu-joints').setAttribute('aria-checked', String($('set-joints').checked));
-  $('menu-seams').setAttribute('aria-checked', $('exp-preview').getAttribute('aria-pressed')); $('menu-seams').disabled = liveParts().length < 2;
+  $('menu-seams').setAttribute('aria-checked', $('exp-preview').getAttribute('aria-pressed')); $('menu-seams').disabled = liveParts().length < 2; $('menu-fillgap').disabled = selection.length !== 2;
 }
 function openMenu(top) {
   closeMenus(); refreshMenus();
@@ -10296,6 +11398,7 @@ function bindChrome() {
   $('ref-input').addEventListener('change', async () => { for (const f of [...$('ref-input').files]) await addRefImage(f); $('ref-input').value = ''; });
   on('menu-joints', () => { const c = $('set-joints'); c.checked = !c.checked; c.dispatchEvent(new Event('change', { bubbles: true })); });
   on('menu-seams', () => $('exp-preview').click());
+  on('menu-fillgap', () => { const l = selection.length >= 2 ? selection : []; if (l.length !== 2) { toast('Select two parts.', 'bad'); return; } fillGapCmd(l[0], l[1]); });
   // dialogs
   document.querySelectorAll('.dlg-x').forEach(x => x.addEventListener('click', () => { x.closest('.dlg').hidden = true; }));
   // dock tabs and folding
@@ -10379,7 +11482,7 @@ function resize() {
 }
 new ResizeObserver(resize).observe(view);
 bindAdjust();
-bindFit(); bindDirPick(); bindCrack(); bindBurst(); bindRelief(); bindOoze(); bindDislodge(); bindBuildWhole(); bindOrg(); bindFloating();
+bindFit(); bindDirPick(); bindCrack(); bindBurst(); bindRelief(); bindOoze(); bindDislodge(); bindBuildWhole(); bindOrg(); bindGroups(); bindSimplify(); bindFloating();
 document.querySelectorAll('#move-frame button').forEach(b => { b.setAttribute('aria-pressed', String(b.dataset.v === moveFrame)); b.addEventListener('click', () => setMoveFrame(b.dataset.v)); });
 document.querySelectorAll('#affect button').forEach(b => { b.setAttribute('aria-pressed', String((b.dataset.v === 'axes') === axesEdit)); b.addEventListener('click', () => setAxesEdit(b.dataset.v === 'axes')); });
 document.querySelectorAll('#pose-mode button').forEach(b => { b.setAttribute('aria-pressed', String(b.dataset.v === poseMode)); b.addEventListener('click', () => setPoseMode(b.dataset.v)); });
@@ -10413,4 +11516,4 @@ $('set-smooth-n').value = $('set-smooth').value; SLIDERS.forEach(syncSlider);   
 renderer.setAnimationLoop(() => { stepGlide(); orbit.update(); fitClipPlanes(); if (sec.on || sec.helpers.size) updateSection(); updateSkeleton(); updateMatView(); renderer.render(scene, camera); navCube.render(); });
 window.__kbReady = true; document.getElementById('kb-boot')?.remove();          // started: no failure notice
 // automated tests only (a query string never reaches the page inside claude.ai)
-if (new URLSearchParams(location.search).has('kbtest')) { window.__kb = { THREE, copySelected, pasteClip, clip, select, selectMany, attach, parentPart, subtreeParts, get camera() { return camera; }, setOrtho, get refs() { return refs; }, rebuildRefs, silhouette, refMask, poseFigures, overlap, orbit, scene, liveParts, renderer, tc, proxy, get links() { return links; }, jointOf, solveLinks, get sprues() { return sprues; }, get kit() { return kit; }, get magnets() { return magnets; }, cutMagnetHoles, get connSel() { return connSel; }, faceAxes, get dirPick() { return dirPick; }, eigenSym3, topoOf, get rp() { return rp; }, get oz() { return oz; }, glueOns, ensureStack, evalStack, newModId, partById, afterHierarchyChange, undo, get MAT() { return MAT; }, bk, drawnRotation, silhouetteBank, Booklet, partThumb, stepNotes, glueOnPart, bestDrawnTurn, turnChoices, setTurn, bookletRenderer, turnQuat, scoreTurn, drawingCrop, org, Org, orgFeatures, orgRead }; }
+if (new URLSearchParams(location.search).has('kbtest')) { window.__kb = { THREE, copySelected, pasteClip, clip, select, selectMany, attach, parentPart, subtreeParts, get camera() { return camera; }, setOrtho, get refs() { return refs; }, rebuildRefs, silhouette, refMask, poseFigures, overlap, orbit, scene, liveParts, renderer, tc, proxy, get links() { return links; }, jointOf, solveLinks, get sprues() { return sprues; }, get kit() { return kit; }, get magnets() { return magnets; }, cutMagnetHoles, get connSel() { return connSel; }, faceAxes, get dirPick() { return dirPick; }, eigenSym3, topoOf, get rp() { return rp; }, get oz() { return oz; }, glueOns, ensureStack, evalStack, newModId, partById, afterHierarchyChange, undo, get MAT() { return MAT; }, bk, drawnRotation, silhouetteBank, Booklet, partThumb, stepNotes, glueOnPart, bestDrawnTurn, turnChoices, setTurn, bookletRenderer, turnQuat, scoreTurn, drawingCrop, RL_PATTERNS, patternBitmap, reliefPattern, makeRelief, mt, mtLay, mtSelect, mtAssign, org, Org, orgFeatures, orgRead, openSprues, matchSprues, get bgroups() { return bgroups; }, bgLayer, layoutBySteps, camera2: () => camera, sinkPush, gapField, gapFiller, fillGapCmd, seamFillers, get sec() { return sec; }, setSectionPlane, sectionStart, seamFrame, plugOutlines, remakePlug, recutPlug, addPart, applyWorld, Tr, worldBox, get lastOp() { return lastOp; }, rerunLast, showAdjust, acceptSnap, oneSTLRaw, exportMeshes, sdfOf }; }

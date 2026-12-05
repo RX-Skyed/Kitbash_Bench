@@ -801,3 +801,267 @@ function solve4(A, b) {
     [M[c], M[p]] = [M[p], M[c]]; for (let r = 0; r < 4; r++) if (r !== c) { const f = M[r][c] / M[c][c]; for (let k = c; k < 5; k++) M[r][k] -= f * M[c][k]; } }
   return M.map((r, i) => r[4] / r[i]);
 }
+
+/* ------------------------------------------------------------------------------------------- sprues -- */
+// A photo of a sprue (the frame the parts come on), as the kit makers show them: every part lies flat, one scale for
+// all, each with its number moulded on the runner beside it. The parts are found by taking the runners away (they
+// are the long bands of one width; parts hang off them by thin gates), and the numbers by the same font reading
+// as the booklet's, tried every way up (sprue numbers run any way round).
+
+/** Inside-distance (pixels) of a 0/1 mask: how far each foreground pixel is from the background. */
+function insideDistance(fg, w, h) { const bg = new Uint8Array(w * h); for (let i = 0; i < w * h; i++) bg[i] = fg[i] ? 0 : 1; return distanceMap(bg, w, h); }
+/** The width of the runners: the commonest thickness along the middle lines of the shapes (runners are most of them). */
+function runnerWidth(fg, D, w, h) {
+  const hist = new Float64Array(256);
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+    const i = y * w + x, d = D[i]; if (!fg[i] || d < 1.5) continue;
+    // a ridge: not smaller than its neighbours across either way
+    const rx = (d > D[i - 1] && d >= D[i + 1]) || (d >= D[i - 1] && d > D[i + 1]), ry = (d > D[i - w] && d >= D[i + w]) || (d >= D[i - w] && d > D[i + w]);
+    if (rx || ry) { const t = Math.min(255, Math.round(2 * d)); hist[t] += 1; }
+  }
+  // smoothed, the strongest thickness (thick parts make a long low tail, runners one tall peak)
+  let best = 0, bv = -1; for (let t = 3; t < 200; t++) { const v = hist[t - 1] + 2 * hist[t] + hist[t + 1]; if (v > bv) { bv = v; best = t; } }
+  return best || 8;
+}
+/** Grow labels over a mask, breadth first, at most `reach` steps, never into `stop`. */
+function growLabels(lab, allow, stop, w, h, reach) {
+  let front = []; for (let i = 0; i < w * h; i++) if (lab[i]) front.push(i);
+  for (let s = 0; s < reach && front.length; s++) {
+    const next = [];
+    for (const i of front) { const x = i % w; for (const j of [x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, i >= w ? i - w : -1, i < w * (h - 1) ? i + w : -1]) if (j >= 0 && allow[j] && !stop[j] && !lab[j]) { lab[j] = lab[i]; next.push(j); } }
+    front = next;
+  }
+}
+/**
+ * The parts and numbers on a sprue photo: { parts: [{ id, x0, y0, x1, y1, mask, area }], nums: [{ n, txt, x0, y0,
+ * x1, y1, score, turn }], runner (width in pixels), fg }. Each part takes the number nearest it (part.n, part.txt).
+ */
+export function findSprue(pg, opt = {}) {
+  const { w, h } = pg, d = pg.data;
+  // the background: the colour round the edge of the photo (a white or grey sheet)
+  const border = []; for (let x = 0; x < w; x += 2) for (const y of [0, 1, h - 2, h - 1]) border.push(4 * (y * w + x)); for (let y = 0; y < h; y += 2) for (const x of [0, 1, w - 2, w - 1]) border.push(4 * (y * w + x));
+  const med = k => { const v = border.map(i => d[i + k]).sort((a, b) => a - b); return v[v.length >> 1]; }, mu = [med(0), med(1), med(2)];
+  const dev = border.map(i => Math.hypot(d[i] - mu[0], d[i + 1] - mu[1], d[i + 2] - mu[2])).sort((a, b) => a - b), t = Math.max(opt.minDev || 22, dev[(dev.length * 0.95) | 0] * 1.6);
+  const g0 = gray(pg), g = blur(g0, w, h, 1), e = sobel(g, w, h);
+  let fg = new Uint8Array(w * h); for (let i = 0; i < w * h; i++) fg[i] = Math.hypot(d[4 * i] - mu[0], d[4 * i + 1] - mu[1], d[4 * i + 2] - mu[2]) > t || e[i] > 90 ? 1 : 0;
+  fg = close(fg, w, h, 1); fg = fillSmallHoles(fg, w, h, Math.max(30, w * h * 0.0004)); fg = open(fg, w, h, 1);
+  let D = insideDistance(fg, w, h); const wr = opt.runner || runnerWidth(fg, D, w, h);
+  // runners and gates opened away: what's left in pieces is the parts; the long network spanning the photo is the frame
+  const r = Math.max(1, Math.round(0.3 * wr)), opened = open(fg, w, h, r), { lab: ol, blobs: ob } = components(opened, w, h);
+  const span = b => Math.hypot(b.x1 - b.x0, b.y1 - b.y0), diag = Math.hypot(w, h);
+  const runnerIds = new Set(ob.filter(b => span(b) > 0.45 * diag || (Math.max(b.x1 - b.x0, b.y1 - b.y0) > 6 * wr && b.area < 1.35 * wr * Math.max(b.x1 - b.x0, b.y1 - b.y0))).map(b => b.id));
+  // parts fused to the frame by a thick gate: their bulk is thicker than any runner
+  const R = Math.max(r + 1, Math.ceil(0.62 * wr)), thick = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) thick[i] = ol[i] && runnerIds.has(ol[i]) && D[i] > R ? 1 : 0;
+  const { lab: tl, blobs: tb } = components(thick, w, h);
+  const minArea = Math.max(25, 0.6 * wr * wr);
+  const lab = new Int32Array(w * h); let k = 0; const idOf = new Map();
+  for (const b of ob) if (!runnerIds.has(b.id) && b.area >= minArea * 0.4) idOf.set('o' + b.id, ++k);
+  for (const b of tb) if (b.area >= Math.max(12, 0.6 * wr * wr)) idOf.set('t' + b.id, ++k);
+  for (let i = 0; i < w * h; i++) { if (ol[i] && idOf.has('o' + ol[i])) lab[i] = idOf.get('o' + ol[i]); else if (tl[i] && idOf.has('t' + tl[i])) lab[i] = idOf.get('t' + tl[i]); }
+  // the runners: the frame network, less the thick bodies grown back to their size
+  const stop = new Uint8Array(w * h);
+  { const tg = new Int32Array(w * h); for (let i = 0; i < w * h; i++) if (tl[i] && idOf.has('t' + tl[i])) tg[i] = 1; growLabels(tg, fg, new Uint8Array(w * h), w, h, R + 1);
+    for (let i = 0; i < w * h; i++) stop[i] = ol[i] && runnerIds.has(ol[i]) && !tg[i] ? 1 : 0; }
+  // each part grows back over the photo's foreground (its thin bits, its edges), but never onto a runner
+  // each part grows back over the photo's foreground (its edges, its thin bits), never onto a runner; how far each
+  // pixel is from the part's thick core is kept: a long thin stretch that runs on to a runner is a gate, not the part
+  const dist = new Int32Array(w * h).fill(-1);
+  { let front = []; for (let i = 0; i < w * h; i++) if (lab[i]) { dist[i] = 0; front.push(i); }
+    for (let st = 1; front.length && st < 40 * wr; st++) { const next = [];
+      for (const i of front) { const x = i % w; for (const j of [x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, i >= w ? i - w : -1, i < w * (h - 1) ? i + w : -1]) if (j >= 0 && fg[j] && !stop[j] && !lab[j]) { lab[j] = lab[i]; dist[j] = st; next.push(j); } }
+      front = next; } }
+  const gateMask = new Uint8Array(w * h);
+  { const far = new Uint8Array(w * h), edge = Math.max(3, r); for (let i = 0; i < w * h; i++) far[i] = dist[i] > edge ? 1 : 0;
+    const touch = dilate(stop, w, h, 1), { lab: gl } = components(far, w, h), gate = new Set();
+    for (let i = 0; i < w * h; i++) if (gl[i] && touch[i]) gate.add(gl[i]);
+    for (let i = 0; i < w * h; i++) if (gl[i] && gate.has(gl[i])) { lab[i] = 0; gateMask[i] = 1; } }
+  // thin parts (a blade, a spear) the opening took away entirely: what's left that isn't runner or gate
+  { const rest = new Uint8Array(w * h); for (let i = 0; i < w * h; i++) rest[i] = fg[i] && !lab[i] && !stop[i] && !gateMask[i] ? 1 : 0;
+    const { lab: rl, blobs: rb } = components(rest, w, h);
+    const touch = dilate(stop, w, h, 1);
+    for (const b of rb) {
+      const L = Math.max(b.x1 - b.x0, b.y1 - b.y0); if (b.area < minArea * 0.5 || L < 1.2 * wr) continue;
+      // its own thickest bit, then the gate (a thinner stretch on to a runner) taken off as above
+      const px = []; let mx = 0; for (let y = b.y0; y < b.y1; y++) for (let x = b.x0; x < b.x1; x++) { const i = y * w + x; if (rl[i] === b.id) { px.push(i); if (D[i] > mx) mx = D[i]; } }
+      const dd = new Map(); let front = px.filter(i => D[i] >= Math.max(0.65 * mx, mx - 2)); for (const i of front) dd.set(i, 0);
+      for (let st = 1; front.length; st++) { const next = []; for (const i of front) { const x = i % w; for (const j of [x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, i >= w ? i - w : -1, i < w * (h - 1) ? i + w : -1]) if (j >= 0 && rl[j] === b.id && !dd.has(j)) { dd.set(j, st); next.push(j); } } front = next; }
+      const farPx = new Uint8Array(w * h); for (const [i, v] of dd) if (v > Math.max(3, r)) farPx[i] = 1;
+      const { lab: fl } = components(farPx, w, h), cut = new Set(); for (const [i] of dd) if (fl[i] && touch[i]) cut.add(fl[i]);
+      const keep = px.filter(i => !(fl[i] && cut.has(fl[i]))); if (keep.length < minArea * 0.4) continue;
+      for (const i of px) if (fl[i] && cut.has(fl[i])) gateMask[i] = 1;
+      const id = ++k; for (const i of keep) lab[i] = id;
+    } }
+  const parts = Array.from({ length: k }, (_, n) => ({ id: n + 1, area: 0, x0: w, y0: h, x1: 0, y1: 0 }));
+  for (let i = 0; i < w * h; i++) { const l = lab[i]; if (!l) continue; const b = parts[l - 1], x = i % w, y = (i / w) | 0; b.area++; if (x < b.x0) b.x0 = x; if (y < b.y0) b.y0 = y; if (x >= b.x1) b.x1 = x + 1; if (y >= b.y1) b.y1 = y + 1; }
+  const out = parts.filter(b => b.area >= minArea).map(b => { const bw = b.x1 - b.x0, bh = b.y1 - b.y0, mask = new Uint8Array(bw * bh);
+    for (let y = b.y0; y < b.y1; y++) for (let x = b.x0; x < b.x1; x++) mask[(y - b.y0) * bw + x - b.x0] = lab[y * w + x] === b.id ? 1 : 0; return { ...b, mask }; });
+  const nums = opt.noNumbers ? [] : sprueNumbers(pg, g0, fg, stop, lab, wr, opt);
+  // a number sits by its part, or by where the part's gate meets the runner: the gates count as their parts' here
+  const labG = lab.slice(); growLabels(labG, gateMask, new Uint8Array(w * h), w, h, Math.round(40 * wr));
+  numberParts(out, nums, labG, w, h, wr);
+  return { parts: out, nums, runner: wr, lines: runnerLines(stop, w, h, wr) };
+}
+/**
+ * The moulded numbers: small marks on the runners and their tabs (darker or lighter than the plastic round them),
+ * in ones and twos, read with the booklet's digits at each quarter turn; the turn that reads best wins.
+ */
+function sprueNumbers(pg, g0, fg, runner, lab, wr, opt) {
+  const { w, h } = pg, near = dilate(runner, w, h, Math.max(2, Math.round(wr)));
+  // the plastic's own brightness round each pixel (the background left out)
+  const rr = Math.max(3, Math.round(wr)), gm = new Float32Array(w * h); for (let i = 0; i < w * h; i++) gm[i] = fg[i] ? g0[i] : 0;
+  const Sg = integral(gm, w, h), Sf = integral(fg, w, h), local = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const i = y * w + x; if (!near[i] || !fg[i]) continue; const n = boxSum(Sf, w, h, x - rr, y - rr, x + rr + 1, y + rr + 1); local[i] = n ? boxSum(Sg, w, h, x - rr, y - rr, x + rr + 1, y + rr + 1) / n : g0[i]; }
+  // how much each pixel differs from the plastic round it, on or just beside a runner, not on a part
+  const diff = new Float32Array(w * h), vals = [];
+  for (let i = 0; i < w * h; i++) if (near[i] && fg[i] && !lab[i]) { diff[i] = g0[i] - local[i]; vals.push(Math.abs(diff[i])); }
+  vals.sort((a, b) => a - b); const sd = (vals[(vals.length * 0.68) | 0] || 8) + 1, T = Math.max(opt.markDev || 18, 2.2 * sd);
+  const out = [];
+  for (const sign of [-1, 1]) {                                             // darker marks, then lighter ones
+    const ink = new Uint8Array(w * h); for (let i = 0; i < w * h; i++) ink[i] = sign * diff[i] > T ? 1 : 0;
+    const { lab: il, blobs } = components(ink, w, h), gl = blobs.filter(b => { const L = Math.max(b.x1 - b.x0, b.y1 - b.y0), S = Math.min(b.x1 - b.x0, b.y1 - b.y0); return L >= Math.max(5, 0.35 * wr) && L <= 2.2 * wr && S >= 1 && b.area >= 0.12 * L * S; });
+    // neighbours of one size make a number (1 or 2 digits, maybe 3)
+    const used = new Set();
+    for (const a of gl) {
+      if (used.has(a)) continue; const grp = [a]; used.add(a);
+      for (let more = true; more;) { more = false; for (const b of gl) if (!used.has(b) && grp.some(c => gap(c, b) < 0.6 * Math.max(sz(c), sz(b)) && sz(b) < 1.6 * sz(c) && sz(c) < 1.6 * sz(b))) { grp.push(b); used.add(b); more = true; } }
+      if (grp.length > 3) continue;
+      const best = readTurned(grp, il, sign * 1, diff, w, T); if (opt.trace) opt.trace.push({ sign, n: grp.length, box: [grp[0].x0, grp[0].y0], best }); if (best && best.score >= (opt.minRead || 0.55)) out.push(best);
+    }
+  }
+  // the same number found dark and light: keep the better read
+  out.sort((a, b) => b.score - a.score); const keep = [];
+  for (const n of out) if (!keep.some(o => Math.min(o.x1, n.x1) > Math.max(o.x0, n.x0) && Math.min(o.y1, n.y1) > Math.max(o.y0, n.y0))) keep.push(n);
+  return keep;
+}
+const sz = b => Math.max(b.x1 - b.x0, b.y1 - b.y0);
+const gap = (a, b) => Math.max(0, Math.max(a.x0, b.x0) - Math.min(a.x1, b.x1), Math.max(a.y0, b.y0) - Math.min(a.y1, b.y1));
+/** A group of marks read as a number at each quarter turn: { n, txt, x0, y0, x1, y1, score, turn }. */
+function readTurned(grp, il, sign, diff, w, T) {
+  let best = null; const reads = [];
+  for (let q = 0; q < 4; q++) {
+    // in the turned frame the digits run left to right and stand upright
+    const tf = (x, y) => q === 0 ? [x, y] : q === 1 ? [y, -x] : q === 2 ? [-x, -y] : [-y, x];
+    const glyphs = grp.map(b => { const cs = [[b.x0, b.y0], [b.x1, b.y0], [b.x0, b.y1], [b.x1, b.y1]].map(([x, y]) => tf(x, y)); return { b, u0: Math.min(...cs.map(c => c[0])), v0: Math.min(...cs.map(c => c[1])), u1: Math.max(...cs.map(c => c[0])), v1: Math.max(...cs.map(c => c[1])) }; }).sort((a, b) => a.u0 - b.u0);
+    // upright digits are taller than wide, and side by side
+    if (glyphs.some(gq => gq.u1 - gq.u0 > 1.25 * (gq.v1 - gq.v0))) continue;
+    if (glyphs.length > 1 && glyphs.some((gq, i) => i && gq.u0 < glyphs[i - 1].u1 - 0.3 * (gq.u1 - gq.u0))) continue;
+    let txt = '', sc = 1;
+    for (const { b, u0, v0, u1, v1 } of glyphs) {
+      const gw = Math.round(u1 - u0), gh = Math.round(v1 - v0);
+      const get = (u, v) => {                                         // back from the turned frame to the photo
+        const U = u0 + u + 0.5, Vv = v0 + v + 0.5, [x, y] = q === 0 ? [U, Vv] : q === 1 ? [-Vv, U] : q === 2 ? [-U, -Vv] : [Vv, -U];
+        const X = Math.floor(x), Y = Math.floor(y); if (X < b.x0 || Y < b.y0 || X >= b.x1 || Y >= b.y1) return 0;
+        const i = Y * w + X; return il[i] === b.id ? Math.min(1, Math.max(0.4, sign * diff[i] / (2 * T))) : 0;
+      };
+      const [, , dig, ds] = classifyGlyph(get, Math.max(1, gw), Math.max(1, gh));
+      txt += dig; sc = Math.min(sc, ds);
+    }
+    const n = parseInt(txt, 10); if (!n) continue;
+    if (txt === '1' && sc < 0.8) continue;
+    // a turn that reads only as well as another is unsure (6 and 9 turned over); the plain way up wins ties
+    reads.push({ n, txt, score: sc, turn: q * 90 });
+    if (!best || sc > best.score + 0.02) best = { n, txt, score: sc, turn: q * 90, x0: Math.min(...grp.map(b => b.x0)), y0: Math.min(...grp.map(b => b.y0)), x1: Math.max(...grp.map(b => b.x1)), y1: Math.max(...grp.map(b => b.y1)) };
+  }
+  // another reading at another turn (a 6 turned over reads 9): kept, for when two parts claim one number
+  if (best) { const alt = reads.filter(r => r.txt !== best.txt).sort((a, b) => b.score - a.score)[0]; if (alt && alt.score > best.score - 0.25) best.alt = alt; }
+  return best;
+}
+/** Each number to the part nearest it (on its runner, beside its gate); a part with two numbers keeps the nearer. */
+function numberParts(parts, nums, lab, w, h, wr) {
+  const byId = new Map(parts.map(p => [p.id, p])), pairs = [];
+  for (const nb of nums) {
+    const cx = (nb.x0 + nb.x1) / 2, cy = (nb.y0 + nb.y1) / 2, R = Math.round(5 * wr), best = new Map();
+    for (let y = Math.max(0, Math.round(cy - R)); y < Math.min(h, cy + R); y += 1) for (let x = Math.max(0, Math.round(cx - R)); x < Math.min(w, cx + R); x += 1) {
+      const l = lab[y * w + x]; if (!l || !byId.has(l)) continue; const dd = Math.hypot(x - cx, y - cy); if (!best.has(l) || dd < best.get(l)) best.set(l, dd);
+    }
+    for (const [l, dd] of best) pairs.push({ nb, p: byId.get(l), dd });
+  }
+  pairs.sort((a, b) => a.dd - b.dd); const took = new Set();
+  for (const { nb, p } of pairs) if (!took.has(nb) && p.n == null) { p.n = nb.n; p.txt = nb.txt; p.num = nb; took.add(nb); }
+  // one number on two parts: the less sure reading takes its other reading (6 and 9), if no part has that one
+  for (let again = true; again;) { again = false;
+    for (const a of parts) for (const b of parts) {
+      if (a === b || a.n == null || a.n !== b.n) continue;
+      const weak = [a, b].filter(q => q.num?.alt && !parts.some(o => o.n === q.num.alt.n)).sort((x, y) => (x.num.score - (x.num.turn ? 0.05 : 0)) - (y.num.score - (y.num.turn ? 0.05 : 0)))[0];
+      if (weak) { const al = weak.num.alt; weak.n = al.n; weak.txt = al.txt; weak.num = { ...weak.num, ...al, alt: null }; again = true; }
+    } }
+}
+/**
+ * The best one-to-one assignment (Hungarian method): cost[i][j] for rows i (sprue parts) and columns j (files), rows
+ * ≤ columns. Returns the column of each row.
+ */
+export function assign(cost) {
+  const n = cost.length, m = cost[0]?.length || 0; if (!n || !m) return [];
+  const big = n > m, N = Math.max(n, m), C = Array.from({ length: N }, (_, i) => Array.from({ length: N }, (_, j) => i < n && j < m ? cost[i][j] : 1e3));
+  const u = new Float64Array(N + 1), v = new Float64Array(N + 1), p = new Int32Array(N + 1), way = new Int32Array(N + 1);
+  for (let i = 1; i <= N; i++) {
+    p[0] = i; let j0 = 0; const minv = new Float64Array(N + 1).fill(Infinity), used = new Uint8Array(N + 1);
+    do {
+      used[j0] = 1; const i0 = p[j0]; let delta = Infinity, j1 = 0;
+      for (let j = 1; j <= N; j++) if (!used[j]) { const cur = C[i0 - 1][j - 1] - u[i0] - v[j]; if (cur < minv[j]) { minv[j] = cur; way[j] = j0; } if (minv[j] < delta) { delta = minv[j]; j1 = j; } }
+      for (let j = 0; j <= N; j++) if (used[j]) { u[p[j]] += delta; v[j] -= delta; } else minv[j] -= delta;
+      j0 = j1;
+    } while (p[j0] !== 0);
+    do { const j1 = way[j0]; p[j0] = p[j1]; j0 = j1; } while (j0);
+  }
+  const out = new Array(n).fill(-1); for (let j = 1; j <= N; j++) if (p[j] && p[j] <= n && j <= m) out[p[j] - 1] = j - 1;
+  return big ? out : out;
+}
+
+/**
+ * The runners as straight lines: the runner pixels thinned to their middle lines (on a grid about a third of a
+ * runner wide), traced from junction to junction and straightened. [[x0, y0, x1, y1], …] in pixels.
+ */
+export function runnerLines(mask, w, h, wr) {
+  const f = Math.max(1, Math.round(wr / 3)), W = Math.ceil(w / f), H = Math.ceil(h / f), g = new Uint8Array(W * H);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (mask[y * w + x]) g[((y / f) | 0) * W + ((x / f) | 0)] = 1;
+  // Zhang–Suen thinning
+  const at = (x, y) => (x < 0 || y < 0 || x >= W || y >= H ? 0 : g[y * W + x]);
+  for (let changed = true; changed;) { changed = false;
+    for (const pass of [0, 1]) { const del = [];
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { if (!g[y * W + x]) continue;
+        const p = [at(x, y - 1), at(x + 1, y - 1), at(x + 1, y), at(x + 1, y + 1), at(x, y + 1), at(x - 1, y + 1), at(x - 1, y), at(x - 1, y - 1)];
+        const B = p.reduce((a, b) => a + b, 0); if (B < 2 || B > 6) continue;
+        let A = 0; for (let k = 0; k < 8; k++) if (!p[k] && p[(k + 1) % 8]) A++; if (A !== 1) continue;
+        if (pass === 0 ? (p[0] * p[2] * p[4] || p[2] * p[4] * p[6]) : (p[0] * p[2] * p[6] || p[0] * p[4] * p[6])) continue;
+        del.push(y * W + x); }
+      for (const i of del) g[i] = 0; if (del.length) changed = true; } }
+  // trace the middle lines between their ends and junctions
+  const nb = i => { const x = i % W, y = (i / W) | 0, o = []; for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) if ((dx || dy) && at(x + dx, y + dy)) o.push((y + dy) * W + x + dx); return o; };
+  const node = i => nb(i).length !== 2, seenE = new Set(), out = [];
+  const key = (a, b) => a < b ? a + ',' + b : b + ',' + a;
+  const simplify = (pts, tol) => { if (pts.length < 3) return pts; const [a, b] = [pts[0], pts[pts.length - 1]]; let mi = 0, md = 0;
+    for (let k = 1; k < pts.length - 1; k++) { const p = pts[k], L = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1, d = Math.abs((b[0] - a[0]) * (a[1] - p[1]) - (a[0] - p[0]) * (b[1] - a[1])) / L; if (d > md) { md = d; mi = k; } }
+    return md > tol ? [...simplify(pts.slice(0, mi + 1), tol).slice(0, -1), ...simplify(pts.slice(mi), tol)] : [a, b]; };
+  for (let s = 0; s < W * H; s++) {
+    if (!g[s] || !node(s)) continue;
+    for (const n0 of nb(s)) {
+      if (seenE.has(key(s, n0))) continue;
+      const path = [s]; let prev = s, cur = n0; seenE.add(key(s, n0));
+      while (true) { path.push(cur); if (node(cur)) break; const nx = nb(cur).find(j => j !== prev && !seenE.has(key(cur, j))); if (nx == null) break; seenE.add(key(cur, nx)); prev = cur; cur = nx; }
+      if (path.length < 3) continue;
+      const pts = simplify(path.map(i => [(i % W + 0.5) * f, (((i / W) | 0) + 0.5) * f]), 1.5 * f);
+      for (let k = 0; k + 1 < pts.length; k++) out.push([pts[k][0], pts[k][1], pts[k + 1][0], pts[k + 1][1]]);
+    }
+  }
+  return joinLines(out, wr);
+}
+/** Runner lines made continuous: stubs with a loose end dropped, and loose ends carried on to the runner they were heading for. */
+function joinLines(lines, wr) {
+  const len = l => Math.hypot(l[2] - l[0], l[3] - l[1]);
+  const onSeg = (x, y, l) => { const dx = l[2] - l[0], dy = l[3] - l[1], L2 = dx * dx + dy * dy || 1, t = Math.max(0, Math.min(1, ((x - l[0]) * dx + (y - l[1]) * dy) / L2)); return [l[0] + t * dx, l[1] + t * dy, Math.hypot(l[0] + t * dx - x, l[1] + t * dy - y)]; };
+  const free = (ls, l, e) => { const x = l[2 * e], y = l[2 * e + 1]; return !ls.some(o => o !== l && onSeg(x, y, o)[2] < 0.7 * wr); };
+  let ls = lines.filter(l => len(l) > 0.3 * wr);
+  for (let pass = 0; pass < 3; pass++) ls = ls.filter(l => !(len(l) < 1.6 * wr && (free(ls, l, 0) || free(ls, l, 1))));   // stubs
+  const add = [];
+  for (const l of ls) for (const e of [0, 1]) {
+    if (!free(ls, l, e)) continue;
+    const x = l[2 * e], y = l[2 * e + 1], ox = l[2 * (1 - e)], oy = l[2 * (1 - e) + 1], L = len(l) || 1, dx = (x - ox) / L, dy = (y - oy) / L;
+    let best = null, bd = 3.5 * wr;
+    for (const o of [...ls, ...add]) { if (o === l) continue; const [px, py, d] = onSeg(x, y, o); if (d < 1e-3 || d >= bd) continue;
+      const ahead = ((px - x) * dx + (py - y) * dy) / d; if (ahead < -0.2) continue; best = [px, py]; bd = d; }
+    if (best) add.push([x, y, best[0], best[1]]);
+  }
+  return [...ls, ...add];
+}
